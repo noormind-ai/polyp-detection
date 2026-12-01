@@ -72,7 +72,23 @@ export default function LoginPage() {
   useEffect(() => {
     if (loading || next === null) return;
     if (!user) { sessionStorage.removeItem(BOUNCE); return; }
-    if (next === "/") return;
+    if (next === "/") {
+      // The screen below (user && next === "/") exists for an ordinary
+      // human to glance at and tap Continue - exactly the dead end an
+      // unattended kiosk PC lands on after waking from Sleep, since the
+      // session is still valid here even on a run where the home page's
+      // own check raced a reconnecting network and bounced here first.
+      // Same polyp_kiosk flag page.tsx uses to auto-open the camera - tied
+      // to this browser profile, not the account, on purpose (see its own
+      // comment), so this only fires on the actual clinic machine.
+      try {
+        if (localStorage.getItem("polyp_kiosk") === "1") {
+          window.location.replace("/?kiosk=1&lang=fa");
+          return;
+        }
+      } catch { /* private mode: just show the normal Continue screen */ }
+      return;
+    }
     // The panel decides for itself, but we already know the answer for an
     // account that has no reviewer record — so say so here instead of sending
     // them to a door that will shut in their face.
