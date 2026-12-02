@@ -439,6 +439,10 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
   // survive several consecutive frames before it is drawn. Artefacts flicker;
   // a polyp in view does not.
   const temporal = useTemporalGate();
+  // Read by WebRTC mode's settings sender, a long-lived closure: the server
+  // applies the same persistence filter before it files a capture.
+  const temporalCfgRef = useRef({ mode: temporal.mode, level: temporal.level });
+  temporalCfgRef.current = { mode: temporal.mode, level: temporal.level };
   // Exact test window, in seconds. The comparison this exists for -- the same
   // footage with persistence on and off -- is only a comparison if both runs
   // cover identical frames, and "I pressed stop at about the same place" is
@@ -532,6 +536,14 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
   // Captures sent to the server, by ref, waiting for its "captured" reply.
   const webrtcPendingRef = useRef<Map<string, { kind: "first" | "best"; boxes: Box[]; takenAtMs: number }>>(new Map());
   const webrtcCaptureSeqRef = useRef(0);
+  // True once the server said it decides auto-capture itself (it holds the
+  // exact frames -- backend/services/auto_capture.py). Until then this page
+  // keeps deciding and asking "file frame #N", so a server from before that
+  // change still gets captures. Per connection: cleared on reconnect.
+  const serverCaptureRef = useRef(false);
+  // Last capture switches sent, as JSON -- same resend-on-change scheme as
+  // autoSettingsSentRef.
+  const captureSettingsSentRef = useRef("");
   /** Drop the current socket so it comes straight back on the current URL.
    *  Set by the socket effect; used when the case id rotates. */
   const reopenSocketRef = useRef<(() => void) | null>(null);
@@ -2820,11 +2832,24 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
   }
 
   /** The server filed a capture (or couldn't). Put it in the strip from the
-   *  server's own copy, so the tile shows the frame that was actually filed. */
+   *  server's own copy, so the tile shows the frame that was actually filed.
+   *  `auto` = the server decided it (no ref); its boxes are in the filed
+   *  image's own pixels, so the tile draws them as they are. */
   async function onWebrtcCaptured(data: WebrtcControl) {
-    const ref = String(data.ref ?? "");
-    const pending = webrtcPendingRef.current.get(ref);
-    webrtcPendingRef.current.delete(ref);
+    let pending: { kind: "first" | "best"; boxes: Box[]; takenAtMs: number } | undefined;
+    if (data.auto) {
+      pending = {
+        kind: data.kind === "first" ? "first" : "best",
+        boxes: Array.isArray(data.boxes) ? (data.boxes as Box[]) : [],
+        // Arrival, not the frame's own moment -- later by one filing (a few
+        // ms) plus one trip back; the timeline marker is that much late.
+        takenAtMs: procStartRef.current ? Date.now() - procStartRef.current : 0,
+      };
+    } else {
+      const ref = String(data.ref ?? "");
+      pending = webrtcPendingRef.current.get(ref);
+      webrtcPendingRef.current.delete(ref);
+    }
     if (!pending || data.error || typeof data.filename !== "string") return;
     const filename = data.filename;
     if (procStartRef.current) captureAtRef.current.set(filename, pending.takenAtMs);
@@ -3428,6 +3453,8 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
     const gen = ++webrtcLoopGenRef.current;
     webrtcOutRef.current = false;
     autoSettingsSentRef.current = "";
+    captureSettingsSentRef.current = "";
+    serverCaptureRef.current = false;
 
     const canvas = document.createElement("canvas");
 
@@ -3483,6 +3510,10 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
         // gate starts over (inside), so stop treating the scope as out.
         autoSettingsSentRef.current = "";
         webrtcOutRef.current = false;
+        // Nor our capture switches; until it confirms it decides captures,
+        // this page does (see serverCaptureRef).
+        captureSettingsSentRef.current = "";
+        serverCaptureRef.current = false;
         serverRecRef.current?.reset();
         webrtcPendingRef.current.clear();
         webrtcFrameRef.current = null;
@@ -3504,6 +3535,13 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
           inBody.applyRemote(v);
           applyLinkHold(v.inside, getOutOfBodyStopMs());
         } else if (data.type === "captured") void onWebrtcCaptured(data);
+        else if (data.type === "capture_mode" && data.server === true) {
+          // From here the server files captures on its own; drop any
+          // appearance this page was midway through, or its "best" would
+          // be asked for as well and filed twice.
+          serverCaptureRef.current = true;
+          resetEpisode();
+        }
       },
       // Same refs/state the JPEG path (ws.onmessage) populates, reused
       // as-is -- the numbers land in the exact same HUD slots so the two
@@ -3524,11 +3562,14 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
         }));
         const shown = temporal.filter(inCanvas.filter((b) => b.conf >= confMinRef.current));
         updateBoxes(shown);
-        // Same first/best capture tiers as JPEG mode. `canvas` is only used
-        // to SCORE candidates (sharpness); the picture filed is the server's
-        // own copy of frame #N -- see flushBest/sendWebrtcCapture.
-        if (webrtcInsideRef.current) maybeAutoCapture(shown, canvas, null);
-        else maybeAutoCapture([], null, null);
+        // Auto-capture: the server decides it on its own frames
+        // (backend/services/auto_capture.py) once it has said so. Before
+        // that -- or against an older server -- this page runs the same
+        // first/best tiers and asks for frame #N (flushBest/sendWebrtcCapture).
+        if (!serverCaptureRef.current) {
+          if (webrtcInsideRef.current) maybeAutoCapture(shown, canvas, null);
+          else maybeAutoCapture([], null, null);
+        }
         if (!d.timing) return;
 
         // gate isn't in the Timing type (same as the JPEG path's ws.onmessage,
@@ -3619,6 +3660,20 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
       };
       const json = JSON.stringify(msg);
       if (json !== autoSettingsSentRef.current && session.send(msg)) autoSettingsSentRef.current = json;
+
+      // Auto-capture's switches: what the doctor's screen filters by, so the
+      // server files exactly what would have been boxed here. Unlike
+      // auto-record this covers every source (demo and replays file too).
+      const cap = {
+        type: "capture_settings",
+        enabled: procedureStartedRef.current,
+        case_id: caseIdRef.current,
+        conf_min: confMinRef.current,
+        temporal: temporalCfgRef.current.mode,
+        temporal_level: temporalCfgRef.current.level,
+      };
+      const capJson = JSON.stringify(cap);
+      if (capJson !== captureSettingsSentRef.current && session.send(cap)) captureSettingsSentRef.current = capJson;
     };
     sendAutoSettingsRef.current = sendAutoSettings;
     if (autoSettingsTimerRef.current) clearInterval(autoSettingsTimerRef.current);
@@ -3637,6 +3692,7 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
     setServerRec(null);
     webrtcPendingRef.current.clear();
     webrtcFrameRef.current = null;
+    serverCaptureRef.current = false;
     webrtcSessionRef.current?.close();
     webrtcSessionRef.current = null;
     setWebrtcStatus(null);
@@ -4962,6 +5018,9 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
                 const next = !procedureStarted;
                 setProcedureStarted(next);
                 procedureStartedRef.current = next;
+                // WebRTC: tell the server now, not at the next 1 s check -- a
+                // quick stop/start would otherwise never reach it.
+                sendAutoSettingsRef.current?.();
                 // A fresh start should not inherit the episode state of whatever
                 // was on camera beforehand, or the first real detection is
                 // treated as a continuation and skipped. Same for tier 3:
@@ -5009,6 +5068,7 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
                   const v = Number(e.target.value);
                   setConfMin(v);
                   confMinRef.current = v;
+                  sendAutoSettingsRef.current?.();
                 }}
                 className="w-full accent-blue-500 cursor-pointer"
               />
