@@ -8,9 +8,14 @@ spectator page. That fix needs a backend restart. This needs none -- it only
 reads files from disk. Delete it once the backend fix is live.
 
 What it can and cannot show:
-  - Video, about 2-3 s behind live: the recorder writes a fragmented MP4 and
-    a fragment only lands on disk at each keyframe (every GOP=60 frames, see
-    backend/services/webrtc_recorder.py).
+  - The recording's own video, untouched (full recorded size and quality):
+    the fragments are passed straight to the browser, which plays them with
+    Media Source Extensions. Nothing is decoded or re-encoded here, so it
+    costs the box almost no CPU.
+  - Delay of one recorder fragment: a fragment only lands on disk when the
+    next keyframe starts, every GOP=60 frames (webrtc_recorder.py). At the
+    ~6 fps measured live on 2026-12-02 that is 10-15 s. That is the floor for
+    this approach; only the backend fix gets below it.
   - No detection boxes: those exist only inside the live backend's memory.
   - Only while the server is recording. Recording pauses when the scope is
     out of the body, and the picture freezes then.
@@ -18,9 +23,9 @@ What it can and cannot show:
 How it reads a file that is still being written: the file is ftyp + moov
 (the "init" part, at the very start) then moof+mdat pairs, one per
 fragment. Each tick it walks the top-level box headers from where it last
-stopped (8-16 bytes read per box, the payload skipped), and for every
-complete new fragment decodes init + that fragment from memory. A fragment
-always starts on a keyframe, so it decodes on its own.
+stopped (8-16 bytes read per box, the payload skipped) and sends every
+complete new fragment. A fragment always starts on a keyframe, so a viewer
+joining late can start from any one of them.
 
 Access: same sign-in cookie and the same POLYP_SPECTATOR_USERS allowlist as
 the normal spectator page (backend/auth.py), so run it with backend/.env.
@@ -31,7 +36,6 @@ Run:  uvicorn tools.spectate_tail:app --host 127.0.0.1 --port 19005
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import logging
 import os
@@ -39,9 +43,8 @@ import re
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi import Request
 
 from backend import auth
 
@@ -50,14 +53,11 @@ log = logging.getLogger("spectate_tail")
 REC_DIR = Path(os.environ.get(
     "SPECTATE_TAIL_REC_DIR",
     Path(__file__).resolve().parents[1] / "backend" / "data" / "recordings"))
-# A recording file not written for this long is treated as "not live".
-LIVE_WITHIN_S = 15.0
+# A recording file not written for this long is treated as "not live". Must
+# be well over one fragment (10-15 s at ~6 fps), or a healthy recording
+# flickers to "waiting" between fragments.
+LIVE_WITHIN_S = 45.0
 POLL_S = 0.5
-# Frames sent per second while replaying a fragment, and their max width.
-# Small on purpose: this shares the box with the live CPU inference.
-SEND_FPS = 8
-MAX_WIDTH = 640
-JPEG_QUALITY = 75
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 app = FastAPI()
@@ -85,9 +85,20 @@ def _box_header(f, pos: int, file_size: int):
     return kind, size
 
 
+def codec_string(init: bytes) -> str:
+    """The MSE codec id ("avc1.PPCCLL") from the avcC box in the init part:
+    profile, constraint flags and level are its bytes 1-3. Falls back to a
+    common High-profile id if the box is somehow not found."""
+    i = init.find(b"avcC")
+    if i < 0 or i + 8 > len(init):
+        return "avc1.640028"
+    b = init[i + 5:i + 8]
+    return "avc1." + b.hex().upper()
+
+
 class FragmentReader:
-    """Yields each complete new fragment of one recording file as
-    init-bytes + fragment-bytes, a standalone decodable MP4."""
+    """Reads one recording file: its init part once, then each complete new
+    fragment (moof+mdat bytes) as it lands."""
 
     def __init__(self, path: Path, start_at_end: bool = True):
         self.path = path
@@ -131,37 +142,8 @@ class FragmentReader:
             self.start_at_end = False
             for a, b in pending:
                 f.seek(a)
-                out.append(self.init + f.read(b - a))
+                out.append(f.read(b - a))
         return out
-
-
-def decode_fragment(data: bytes) -> tuple[list[bytes], float]:
-    """-> (JPEGs evenly picked to SEND_FPS, fragment duration in seconds)."""
-    import av
-    import cv2
-
-    frames, times = [], []
-    with av.open(io.BytesIO(data), format="mp4") as c:
-        s = c.streams.video[0]
-        s.thread_count = 1
-        for fr in c.decode(s):
-            frames.append(fr)
-            times.append(float(fr.time or 0.0))
-    if not frames:
-        return [], 0.0
-    dur = max(0.1, (times[-1] - times[0]) + 1 / 30)
-    want = max(1, round(dur * SEND_FPS))
-    step = max(1, len(frames) // want)
-    out = []
-    for fr in frames[::step]:
-        img = fr.to_ndarray(format="bgr24")
-        h, w = img.shape[:2]
-        if w > MAX_WIDTH:
-            img = cv2.resize(img, (MAX_WIDTH, round(h * MAX_WIDTH / w)), interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
-        if ok:
-            out.append(buf.tobytes())
-    return out, dur
 
 
 def live_file(case_id: str) -> Path | None:
@@ -195,12 +177,16 @@ def _user(cookies) -> str | None:
 @app.get("/rooms")
 async def rooms(request: Request):
     if not _user(request.cookies):
-        return JSONResponse({"error": "sign in to the polyp app first (same browser), with a spectator account"}, 403)
+        return JSONResponse(
+            {"error": "sign in to the polyp app first (same browser), with a spectator account"}, 403)
     return {"rooms": live_cases()}
 
 
 @app.websocket("/ws/{case_id}")
 async def watch(ws: WebSocket, case_id: str):
+    """Messages down: text {"status": "live"|"waiting"}, text {"codec": ...}
+    followed by one binary init part (again whenever the recording file
+    changes), then one binary message per fragment."""
     await ws.accept()
     user = _user(ws.cookies)
     if not user or not _SAFE_ID.match(case_id):
@@ -208,6 +194,7 @@ async def watch(ws: WebSocket, case_id: str):
         return
     log.info("tail spectate opened | case=%s | user=%s", case_id, user)
     reader: FragmentReader | None = None
+    init_sent_for: Path | None = None
     last_status = None
 
     async def status(s: str):
@@ -237,16 +224,13 @@ async def watch(ws: WebSocket, case_id: str):
             if not frags:
                 await asyncio.sleep(POLL_S)
                 continue
+            if init_sent_for != path:
+                await ws.send_text(json.dumps({"codec": codec_string(reader.init)}))
+                await ws.send_bytes(reader.init)
+                init_sent_for = path
             await status("live")
             for frag in frags:
-                jpegs, dur = await asyncio.to_thread(decode_fragment, frag)
-                # Several fragments queued up = we're behind: show them faster.
-                gap = dur / max(1, len(jpegs)) / max(1, len(frags))
-                for j in jpegs:
-                    if gone.done():
-                        break
-                    await ws.send_bytes(j)
-                    await asyncio.sleep(gap)
+                await ws.send_bytes(frag)
     except Exception as e:
         log.info("tail spectate ended | case=%s | %s", case_id, e)
     finally:
@@ -263,12 +247,12 @@ header{padding:10px 14px;background:#121821;display:flex;gap:12px;align-items:ce
 #note{font-size:13px;color:#f3c969}
 main{padding:14px}
 a{color:#7cc4ff}
-img{max-width:100%;max-height:85vh;display:block;margin:auto;background:#000}
+video{max-width:100%;max-height:85vh;display:block;margin:auto;background:#000}
 #st{font-weight:600}
 li{margin:6px 0}
 </style></head><body>
 <header><b>Live spectator</b><span id="st"></span>
-<span id="note">Video only, about 2-3 s behind. No detection boxes in this view.
+<span id="note">Video only, about 10-15 s behind live. No detection boxes in this view.
 Freezes while the scope is out of the body.</span></header>
 <main id="m"></main>
 <script>
@@ -283,16 +267,46 @@ function lobby(){
   }).catch(()=>{m.textContent="Server unreachable. Retrying...";setTimeout(lobby,3000);});
 }
 function watch(){
-  m.innerHTML='<p><a href="./">&larr; all cases</a> &nbsp; Case '+caseId+'</p><img id="v">';
+  m.innerHTML='<p><a href="./">&larr; all cases</a> &nbsp; Case '+caseId+'</p><video id="v" muted autoplay playsinline controls></video>';
   const v=document.getElementById("v");
-  let url=null;
+  let sb=null, queue=[];
+  // One MediaSource per recording file; a new {"codec"} message means a new
+  // file, so start a fresh one. "sequence" mode lays fragments end to end
+  // from 0, so a viewer joining mid-recording needs no timestamp maths.
+  function setup(codec){
+    sb=null; queue=[];
+    const ms=new MediaSource();
+    v.src=URL.createObjectURL(ms);
+    ms.addEventListener("sourceopen",()=>{
+      const type='video/mp4; codecs="'+codec+'"';
+      if(!MediaSource.isTypeSupported(type)){st.textContent="This browser cannot play "+type;return;}
+      sb=ms.addSourceBuffer(type); sb.mode="sequence";
+      sb.addEventListener("updateend",pump); pump();
+    },{once:true});
+  }
+  function pump(){
+    if(!sb||sb.updating) return;
+    if(queue.length){
+      const b=v.buffered, endBefore=b.length?b.end(b.length-1):0;
+      sb.appendBuffer(queue.shift());
+      // Still playing an older fragment when a new one lands = falling
+      // behind: jump to the start of the new one instead of drifting.
+      if(endBefore && v.currentTime < endBefore-1) v.currentTime=endBefore;
+      v.play().catch(()=>{});
+      return;
+    }
+    // Keep memory flat on a long procedure: drop what is well behind us.
+    const b=v.buffered;
+    if(b.length && v.currentTime-b.start(0)>60) sb.remove(b.start(0), v.currentTime-30);
+  }
   const proto=location.protocol==="https:"?"wss:":"ws:";
   const ws=new WebSocket(proto+"//"+location.host+location.pathname.replace(/[^/]*$/,"")+"ws/"+encodeURIComponent(caseId));
-  ws.binaryType="blob";
+  ws.binaryType="arraybuffer";
   ws.onmessage=e=>{
-    if(typeof e.data==="string"){const s=JSON.parse(e.data).status;
-      st.textContent=s==="live"?"LIVE":"Waiting for recording...";return;}
-    const u=URL.createObjectURL(e.data); v.src=u; if(url)URL.revokeObjectURL(url); url=u;
+    if(typeof e.data==="string"){const d=JSON.parse(e.data);
+      if(d.codec){setup(d.codec);return;}
+      st.textContent=d.status==="live"?"LIVE (10-15 s behind)":"Waiting for recording...";return;}
+    queue.push(e.data); pump();
   };
   ws.onclose=e=>{st.textContent=e.code===1008?"Not allowed: sign in to the polyp app first, with a spectator account":"Disconnected, reconnecting...";
     if(e.code!==1008)setTimeout(watch,2000);};

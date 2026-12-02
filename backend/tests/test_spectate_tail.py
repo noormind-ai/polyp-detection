@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 av = pytest.importorskip("av")
-pytest.importorskip("cv2")
 
 from tools import spectate_tail as t  # noqa: E402
 
@@ -31,6 +30,14 @@ def write_fmp4(path, n_frames, gop=10):
     c.close()
 
 
+def decodes(init, frag):
+    """init + one fragment must be a playable MP4 on its own -- what the
+    browser's MediaSource gets."""
+    import io
+    with av.open(io.BytesIO(init + frag), format="mp4") as c:
+        return sum(1 for _ in c.decode(video=0))
+
+
 def test_reads_complete_fragments_and_ignores_a_half_written_tail(tmp_path):
     full = tmp_path / "full.mp4"
     write_fmp4(full, 40)
@@ -41,15 +48,14 @@ def test_reads_complete_fragments_and_ignores_a_half_written_tail(tmp_path):
     r = t.FragmentReader(part, start_at_end=False)
     frags = r.new_fragments()
     assert len(frags) >= 2
-    jpegs, dur = t.decode_fragment(frags[0])
-    assert jpegs and jpegs[0][:2] == b"\xff\xd8"
-    assert dur > 0
+    assert all(f[4:8] == b"moof" for f in frags)
+    assert decodes(r.init, frags[0]) > 0
 
     # The rest of the file lands: exactly the missing fragment is read next.
     part.write_bytes(data)
     more = r.new_fragments()
     assert len(more) == 1
-    assert t.decode_fragment(more[0])[0]
+    assert decodes(r.init, more[0]) > 0
     assert r.new_fragments() == []
 
 
@@ -57,3 +63,13 @@ def test_joining_late_starts_at_the_newest_fragment(tmp_path):
     f = tmp_path / "a.mp4"
     write_fmp4(f, 40)
     assert len(t.FragmentReader(f).new_fragments()) == 1
+
+
+def test_codec_string_comes_from_the_avcc_box(tmp_path):
+    f = tmp_path / "a.mp4"
+    write_fmp4(f, 12)
+    r = t.FragmentReader(f)
+    r.new_fragments()
+    c = t.codec_string(r.init)
+    assert c.startswith("avc1.") and len(c) == 11
+    assert t.codec_string(b"no box here") == "avc1.640028"
