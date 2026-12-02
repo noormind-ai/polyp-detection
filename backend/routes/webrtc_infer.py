@@ -82,6 +82,10 @@ CAPTURE_QUEUE_MAX = 30
 # JPEG quality for the copy sent to spectators -- same as the browser's own
 # frames in JPEG mode, which is what the spectator view was built around.
 SPECTATE_JPEG_QUALITY = 85
+# Longest side of the spectator copy. The model's own input (320-640) looked
+# too small to a reviewer; the full received frame (1344x1080 live) costs
+# ~2x the bytes of this for little visible gain on a laptop-sized view.
+SPECTATE_MAX_SIDE = 960
 # How long a recording cut off by a dropped connection is held open for the
 # browser to reconnect and continue it. Closing it at once split one
 # procedure into several files, one per drop (seen 2026-12-02: one case in
@@ -304,8 +308,6 @@ async def _consume_track(track, sess: "_Session", eng) -> None:
                 log.error("webrtc frame inference error (user=%s): %s", user, e)
                 await sess.send({"error": str(e)[:200]})
                 continue
-            # Boxes in `small`'s own pixels, for the spectator copy below.
-            model_boxes = detections
             if back != 1.0:
                 detections = _scale_boxes(detections, back)
 
@@ -326,7 +328,7 @@ async def _consume_track(track, sess: "_Session", eng) -> None:
             # auto-capture never adds to the live overlay's latency.
             _capture_feed(sess, detections, img, frame_id, now)
             # Same rule for spectators: after the boxes, never awaited here.
-            _spectate_feed(sess, small, model_boxes, timing)
+            _spectate_feed(sess, img, detections, timing)
             if n % FRAME_LOG_EVERY == 0:
                 log.info("webrtc frame %d inferred (user=%s)", n, user)
     except Exception:
@@ -339,9 +341,10 @@ async def _consume_track(track, sess: "_Session", eng) -> None:
 def _spectate_feed(sess: "_Session", img, boxes: list, timing: dict) -> None:
     """Mirror one inferred frame to spectators of this case, the way
     infer.py's _stream_frames does for JPEG mode. Spectators never see the
-    WebRTC video itself, so the picture is re-encoded here: the model-sized
-    frame (`img`), with boxes in its own pixels -- the spectator draws them
-    on the picture as sent.
+    WebRTC video itself, so the picture is re-encoded here: the received
+    frame (`img`) shrunk to SPECTATE_MAX_SIDE, with `boxes` (in `img`'s
+    pixels) scaled to match -- the spectator draws them on the picture as
+    sent.
 
     Costs one dict lookup when nobody is watching. Otherwise starts a task
     and returns: the JPEG encode runs on a worker thread, and a frame is
@@ -350,27 +353,33 @@ def _spectate_feed(sess: "_Session", img, boxes: list, timing: dict) -> None:
     case_id = sess.case_id
     if not case_id or sess.spectate_busy or not spectate_bus.has_subscribers(case_id):
         return
+    h, w = img.shape[:2]
+    k = min(1.0, SPECTATE_MAX_SIDE / max(h, w))
     payload = {
-        "boxes": boxes,
+        "boxes": _scale_boxes(boxes, k) if k != 1.0 else boxes,
         "timing": timing,
         "sent_at_ms": int(time.time() * 1000),
         "room_stats": spectate_bus.get_room_stats(case_id),
     }
     sess.spectate_busy = True
-    task = asyncio.create_task(_spectate_send(sess, case_id, img, payload))
+    task = asyncio.create_task(_spectate_send(sess, case_id, img, k, payload))
     _spectate_tasks.add(task)
     task.add_done_callback(_spectate_tasks.discard)
 
 
-def _encode_spectate_jpeg(img) -> bytes | None:
+def _encode_spectate_jpeg(img, k: float = 1.0) -> bytes | None:
     import cv2
+    if k != 1.0:
+        h, w = img.shape[:2]
+        img = cv2.resize(img, (max(1, round(w * k)), max(1, round(h * k))),
+                         interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, SPECTATE_JPEG_QUALITY])
     return buf.tobytes() if ok else None
 
 
-async def _spectate_send(sess: "_Session", case_id: str, img, payload: dict) -> None:
+async def _spectate_send(sess: "_Session", case_id: str, img, k: float, payload: dict) -> None:
     try:
-        jpeg = await asyncio.to_thread(_encode_spectate_jpeg, img)
+        jpeg = await asyncio.to_thread(_encode_spectate_jpeg, img, k)
         if jpeg:
             await spectate_bus.broadcast(case_id, payload, jpeg)
     except Exception:

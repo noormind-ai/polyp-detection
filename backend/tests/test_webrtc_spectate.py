@@ -63,6 +63,23 @@ def test_frame_reaches_spectator_with_boxes_and_jpeg():
     asyncio.run(run())
 
 
+def test_large_frame_is_shrunk_and_boxes_follow():
+    async def run():
+        import cv2
+        spec = FakeSpectator()
+        spectate_bus.subscribe("c1", spec)
+        big = np.zeros((1080, 1344, 3), dtype=np.uint8)
+        w._spectate_feed(w._Session(None, "u", "c1"), big, [{"bbox": [0, 0, 1344, 1080], "conf": 0.5}], {})
+        await drain()
+        meta, jpeg = unpack(spec.got[0])
+        pic = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        assert max(pic.shape[:2]) == w.SPECTATE_MAX_SIDE
+        # The picture's size is rounded to whole pixels, the box is not.
+        assert meta["boxes"][0]["bbox"] == pytest.approx(
+            [0, 0, pic.shape[1], pic.shape[0]], abs=1)
+    asyncio.run(run())
+
+
 def test_nobody_watching_or_no_case_id_does_nothing():
     async def run():
         w._spectate_feed(w._Session(None, "u", "c1"), img(), [BOX], {})
