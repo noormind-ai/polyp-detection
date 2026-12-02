@@ -3902,6 +3902,11 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
       // probe works. A cross-origin file would taint it and silently disable it.
       setSelectedId(optionValue);
       switchCaptureMode(mode);
+      // A file has no proc-amp to tune and no border to find, so it skips
+      // calibration. Without this, a file picked from the Live Camera page
+      // stayed in "setup": inference ran, but the Detected panel and the
+      // controls column (both shown only in "live") stayed hidden.
+      setPhase("live");
       // A saved recording is a MediaRecorder WebM written in streaming mode: no
       // duration in the header, so the browser reports Infinity and the scrub bar
       // has no range. The API already knows the length — using it beats making
@@ -3998,6 +4003,9 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
       }
       stream.getVideoTracks()[0].addEventListener("ended", stopCamera);
       switchCaptureMode("screen");
+      // Same as startFileSource: screen share frames itself through the
+      // region selector, not calibration, so it goes straight to "live".
+      setPhase("live");
       setCameraBusy(false);
       setStreaming(true);
       beginLoop();
