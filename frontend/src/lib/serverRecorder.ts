@@ -44,9 +44,11 @@ export type ServerRecorder = RecorderLike & {
   /** Feed the `rec` field of each inference result: where that frame sits. */
   noteMark: (rec: { id?: string; offset_ms?: number } | undefined) => void;
   snapshot: () => ServerRecSnapshot;
-  /** The connection was rebuilt (webrtcRecovery.ts): the server already
-   *  finalized the old recording as "disconnect" and will never reply about
-   *  it. Forget it, so the auto-record rules start a fresh one. */
+  /** The connection was rebuilt (webrtcRecovery.ts): the server is holding
+   *  the old recording and will not reply about it on this connection.
+   *  Forget it, so the auto-record rules ask to start again -- the server
+   *  then continues the held recording for this case rather than opening a
+   *  new file (webrtc_infer.py, _park). */
   reset: () => void;
 };
 

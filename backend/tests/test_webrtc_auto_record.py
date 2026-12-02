@@ -109,3 +109,45 @@ def test_no_settings_no_recording(monkeypatch):
     s = w._Session(FakeWS(), "tester")
     run(s, [(0.0, True), (1.0, True)])
     assert FakeRec.made == []
+
+
+def test_reconnect_continues_the_same_recording(sess, monkeypatch):
+    """A dropped connection used to close the file at once, so one procedure
+    became one file per drop. Now the next connection for the same case
+    continues it."""
+    monkeypatch.setattr(w, "_parked", {})
+
+    async def go():
+        assert await w._rec_start(sess, "c1", "camera", None)
+        first = sess.recording
+        sess.recording = None
+        w._park("tester", first)                 # the connection dropped
+        again = w._Session(FakeWS(), "tester")   # the browser reconnects
+        assert await w._rec_start(again, "c1", "camera", None)
+        assert again.recording is first and not first.stopped
+        assert again.websocket.out[-1]["recording_id"] == first.id
+        assert w._parked == {}
+    asyncio.run(go())
+    assert len(FakeRec.made) == 1
+    assert FakeRec.made[0].log == ["start", "pause", "resume"]
+
+
+def test_held_recording_closes_if_nobody_reconnects(sess, monkeypatch):
+    monkeypatch.setattr(w, "_parked", {})
+    monkeypatch.setattr(w, "RECONNECT_GRACE_S", 0.01)
+
+    async def go():
+        assert await w._rec_start(sess, "c1", "camera", None)
+        w._park("tester", sess.recording)
+        await asyncio.sleep(0.1)
+        # A different case after that does not pick it up either.
+        other = w._Session(FakeWS(), "tester")
+        assert await w._rec_start(other, "c2", "camera", None)
+    asyncio.run(go())
+    assert FakeRec.made[0].log == ["start", "pause", "stop:disconnect"]
+    assert len(FakeRec.made) == 2
+
+
+def test_grace_stays_under_the_interrupted_threshold():
+    from backend.routes import recordings
+    assert w.RECONNECT_GRACE_S < recordings.STALE_AFTER_S
