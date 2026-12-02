@@ -195,7 +195,7 @@ def _user(cookies) -> str | None:
 @app.get("/rooms")
 async def rooms(request: Request):
     if not _user(request.cookies):
-        return JSONResponse({"error": "sign in at /polyp first, with a spectator account"}, 403)
+        return JSONResponse({"error": "sign in to the polyp app first (same browser), with a spectator account"}, 403)
     return {"rooms": live_cases()}
 
 
@@ -294,7 +294,7 @@ function watch(){
       st.textContent=s==="live"?"LIVE":"Waiting for recording...";return;}
     const u=URL.createObjectURL(e.data); v.src=u; if(url)URL.revokeObjectURL(url); url=u;
   };
-  ws.onclose=e=>{st.textContent=e.code===1008?"Not allowed: sign in at /polyp with a spectator account":"Disconnected, reconnecting...";
+  ws.onclose=e=>{st.textContent=e.code===1008?"Not allowed: sign in to the polyp app first, with a spectator account":"Disconnected, reconnecting...";
     if(e.code!==1008)setTimeout(watch,2000);};
 }
 caseId?watch():lobby();
