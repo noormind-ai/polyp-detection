@@ -23,6 +23,7 @@ from fastapi import APIRouter, WebSocket
 
 from backend import auth
 from backend.services import engine, turn_credentials
+from backend.services.auto_capture import AutoCapture, CaptureSettings, sharpness
 from backend.services.auto_record import AutoRecord, Settings
 from backend.services.in_body import EVAL_INTERVAL_S, InBodyGate
 
@@ -73,6 +74,11 @@ INBODY_REPORT_EVERY_S = 0.4
 # A recording the server failed to open (full disk, bad case id) is not
 # retried on every gate evaluation -- once per this long instead.
 AUTO_START_RETRY_S = 30.0
+# Frames with boxes waiting for the auto-capture worker. It needs ~1 ms per
+# frame (sharpness on a 160px copy), so this only fills if something is badly
+# wrong; past it frames are dropped rather than held in memory (~1.2 MB each
+# at 720x576).
+CAPTURE_QUEUE_MAX = 30
 
 
 def _model_side(eng) -> int:
@@ -137,6 +143,17 @@ class _Session:
         self.retry_start_at = 0.0
         self.inbody_sent: tuple | None = None
         self.inbody_sent_at = 0.0
+        # The gate's latest verdict (not "confirmed"): a frame filed for
+        # review must be inside, same rule the browser applied.
+        self.inside = True
+        # Auto-capture, decided here (see backend/services/auto_capture.py).
+        # Off until the browser sends {"type": "capture_settings"} -- a page
+        # from before this change never does, and keeps filing its own way.
+        self.capture = AutoCapture()
+        self.capture_on = False
+        self.capture_q: asyncio.Queue | None = None
+        self.capture_worker: asyncio.Task | None = None
+        self.capture_tasks: set = set()
 
     def rec_state(self) -> str:
         r = self.recording
@@ -235,6 +252,7 @@ async def _consume_track(track, sess: "_Session", eng) -> None:
             now = time.monotonic()
             gate_due = now - sess.last_gate_at >= EVAL_INTERVAL_S
             if sess.auto.confirmed_out(now) and not gate_due:
+                _capture_feed(sess, [], None, None, now)
                 continue
 
             img = frame.to_ndarray(format="bgr24")
@@ -247,6 +265,7 @@ async def _consume_track(track, sess: "_Session", eng) -> None:
                 except Exception:
                     log.exception("in-body gate step failed (user=%s)", sess.user)
                 if sess.auto.confirmed_out(now):
+                    _capture_feed(sess, [], None, None, now)
                     continue
             # The ring keeps the FULL received frame: captures get whatever
             # size the operator chose to stream, not the model's.
@@ -282,6 +301,9 @@ async def _consume_track(track, sess: "_Session", eng) -> None:
             if rec_id:
                 out["rec"] = {"id": rec_id, "offset_ms": offset}
             await sess.send(out)
+            # Only AFTER the boxes are on their way, and only a queue put:
+            # auto-capture never adds to the live overlay's latency.
+            _capture_feed(sess, detections, img, frame_id, now)
             if n % FRAME_LOG_EVERY == 0:
                 log.info("webrtc frame %d inferred (user=%s)", n, user)
     except Exception:
@@ -416,6 +438,8 @@ async def webrtc_infer_stream(websocket: WebSocket):
     finally:
         if track_task:
             track_task.cancel()
+        if sess.capture_worker is not None:
+            sess.capture_worker.cancel()
         # A dropped connection must not leave a recording open forever: close
         # it now. Its metadata says why, so the next incident is readable.
         if sess.starting is not None:
@@ -438,10 +462,10 @@ async def _handle_control(sess: _Session, msg: dict) -> None:
     """Commands from the browser.
 
     Auto-record's in-body rules are decided HERE ("auto" only carries the
-    browser's switches; see _gate_step). Manual record commands and
-    auto-capture's first/best tiers still come from the browser; the server
-    writes the stream it is receiving and files the exact frame a result was
-    computed on."""
+    browser's switches; see _gate_step), and so is auto-capture
+    ("capture_settings" carries its switches; see _capture_feed). Manual
+    record commands still come from the browser. "capture" (file frame #N)
+    stays for pages loaded before server-side capture existed."""
     kind = msg.get("type")
     if kind == "auto":
         _handle_auto(sess, msg)
@@ -449,6 +473,8 @@ async def _handle_control(sess: _Session, msg: dict) -> None:
         await _handle_record(sess, msg)
     elif kind == "capture":
         await _handle_capture(sess, msg)
+    elif kind == "capture_settings":
+        await _handle_capture_settings(sess, msg)
 
 
 def _handle_auto(sess: _Session, msg: dict) -> None:
@@ -465,6 +491,7 @@ async def _gate_step(sess: _Session, img, now: float) -> None:
     """One in-body evaluation: update the verdict, apply auto-record, and
     tell the browser (its in-body panel, box overlay and AI-health banner)."""
     inside = sess.gate.update(img) if sess.auto.settings.filter else True
+    sess.inside = inside
     sess.auto.note(inside, now)
     if sess.starting is None:
         action = sess.auto.step(sess.rec_state(), now)
@@ -576,9 +603,8 @@ async def _handle_record(sess: _Session, msg: dict) -> None:
 async def _handle_capture(sess: _Session, msg: dict) -> None:
     """File one inferred frame as an auto-capture, exactly as POST
     /feedback/{case}/auto-capture would -- same table, same fields -- but
-    with the picture taken from the ring instead of uploaded."""
-    from backend.routes import feedback
-
+    with the picture taken from the ring instead of uploaded. Only pages from
+    before server-side capture send this (see _handle_capture_settings)."""
     ref = msg.get("ref")
     frame_id = msg.get("frame")
     entry = sess.ring.get(frame_id) if isinstance(frame_id, int) else None
@@ -589,20 +615,96 @@ async def _handle_capture(sess: _Session, msg: dict) -> None:
     case_id = str(msg.get("case_id", ""))
     capture_kind = msg.get("kind") if msg.get("kind") in ("first", "best") else ""
     try:
-        import cv2
-        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
-        if not ok:
-            raise ValueError("jpeg encode failed")
         filename = await asyncio.to_thread(
-            feedback._save_and_record, case_id, buf.tobytes(), None,
-            {"source": "auto", "status": "pending",
-             "ai_detections": json.dumps(msg.get("boxes") or []),
-             "recording_id": rec_id or "",
-             "video_offset_ms": "" if offset is None else str(offset),
-             "capture_kind": capture_kind})
+            _encode_and_save, case_id, img, msg.get("boxes") or [], (rec_id, offset), capture_kind)
     except Exception as e:
         log.warning("webrtc capture failed (user=%s): %s", sess.user, e)
         await sess.send({"type": "captured", "ref": ref, "error": str(e)[:200]})
         return
     await sess.send({"type": "captured", "ref": ref, "filename": filename, "case_id": case_id,
                      "width": int(img.shape[1]), "height": int(img.shape[0])})
+
+
+def _encode_and_save(case_id: str, img, boxes: list, meta, kind: str) -> str:
+    """Blocking: JPEG encode + disk write + database row. Worker thread only --
+    the encode alone is ~3 ms at 720x576 and ~12 ms at 1080p, time the event
+    loop would otherwise spend not sending boxes."""
+    import cv2
+    from backend.routes import feedback
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not ok:
+        raise ValueError("jpeg encode failed")
+    rec_id, offset = meta if meta else (None, None)
+    return feedback._save_and_record(case_id, buf.tobytes(), None, {
+        "source": "auto", "status": "pending",
+        "ai_detections": json.dumps(boxes),
+        "recording_id": rec_id or "",
+        "video_offset_ms": "" if offset is None else str(offset),
+        "capture_kind": kind})
+
+
+async def _handle_capture_settings(sess: _Session, msg: dict) -> None:
+    """The browser's capture switches. The first one also switches the server
+    from "file what the browser asks for" to "decide here"."""
+    sess.capture.configure(CaptureSettings.from_msg(msg))
+    if not sess.capture_on:
+        sess.capture_on = True
+        sess.capture_q = asyncio.Queue(maxsize=CAPTURE_QUEUE_MAX)
+        sess.capture_worker = asyncio.create_task(_capture_worker(sess))
+        # The browser keeps filing its own way until it hears this, so a new
+        # page talking to a server from before this change loses nothing.
+        await sess.send({"type": "capture_mode", "server": True})
+
+
+def _capture_feed(sess: _Session, detections, img, frame_id, now: float) -> None:
+    """One inferred (or skipped) frame, from the frame loop. Cheap on purpose:
+    the box filter is a few comparisons; sharpness scoring, the decision and
+    the filing all happen in _capture_worker."""
+    if not sess.capture_on or not sess.capture.settings.enabled:
+        return
+    # Same order as the browser: the filters see every inferred frame (the
+    # persistence filter counts frames), then outside counts as no detection.
+    shown = sess.capture.shown(detections) if detections else []
+    if not sess.inside:
+        shown = []
+    meta = sess.ring[frame_id][1:] if frame_id in sess.ring else (None, None)
+    # Tagged with the case it was seen under: a frame still queued when the
+    # case id changes belongs to the patient who just left, not the next one.
+    case_id = sess.capture.settings.case_id
+    try:
+        sess.capture_q.put_nowait((case_id, shown, img if shown else None, now, meta))
+    except asyncio.QueueFull:
+        log.warning("auto-capture queue full, frame dropped (user=%s)", sess.user)
+
+
+async def _capture_worker(sess: _Session) -> None:
+    """Frames in order, one at a time (the rules are a state machine)."""
+    while True:
+        case_id, shown, img, now, meta = await sess.capture_q.get()
+        try:
+            sharp = await asyncio.to_thread(sharpness, img) if img is not None else None
+            # Checked after the await, so a switch during it is caught too.
+            if case_id != sess.capture.settings.case_id:
+                continue  # queued under the previous case: see _capture_feed
+            for c in sess.capture.step(shown, img, now, meta, sharp=sharp):
+                t = asyncio.create_task(_file_auto_capture(sess, c, case_id))
+                sess.capture_tasks.add(t)
+                t.add_done_callback(sess.capture_tasks.discard)
+        except Exception:
+            log.exception("auto-capture step failed (user=%s)", sess.user)
+
+
+async def _file_auto_capture(sess: _Session, c, case_id: str) -> None:
+    """File one capture the server decided on, then tell the browser so its
+    strip shows it. `auto: true` marks it as the server's own (no ref)."""
+    try:
+        filename = await asyncio.to_thread(_encode_and_save, case_id, c.img, c.boxes, c.meta, c.kind)
+    except Exception as e:
+        log.warning("webrtc auto-capture failed (user=%s): %s", sess.user, e)
+        return
+    try:
+        await sess.send({"type": "captured", "auto": True, "kind": c.kind, "boxes": c.boxes,
+                         "filename": filename, "case_id": case_id,
+                         "width": int(c.img.shape[1]), "height": int(c.img.shape[0])})
+    except Exception:
+        pass  # filed either way; only the browser's strip tile is missing

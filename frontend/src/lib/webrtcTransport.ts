@@ -32,9 +32,10 @@ export type WebrtcResult = {
 
 /** Messages that are not inference results: server recording state
  *  ("recording"), filed captures ("captured"), and the server's in-body
- *  verdict ("inbody" -- the server runs the gate in this mode). See
+ *  verdict ("inbody" -- the server runs the gate in this mode), and
+ *  "capture_mode" (the server now decides auto-capture itself). See
  *  backend/routes/webrtc_infer.py's _handle_control and _gate_step. */
-export type WebrtcControl = { type: "recording" | "captured" | "inbody"; [k: string]: unknown };
+export type WebrtcControl = { type: "recording" | "captured" | "inbody" | "capture_mode"; [k: string]: unknown };
 
 /** Numbers the browser itself measured -- not derived, not guessed.
  *  encodeMsPerFrame comes straight from getStats()'s outbound-rtp report
@@ -157,7 +158,8 @@ function openAttempt(opts: SessionOpts, emit: (e: AttemptEvent) => void): Attemp
         pc.setRemoteDescription({ type: "answer", sdp: data.sdp })
           .then(() => { negotiated = true; })
           .catch(() => { if (!closed) emit({ kind: "pipe", state: "failed" }); });
-      } else if (data.type === "recording" || data.type === "captured" || data.type === "inbody") {
+      } else if (data.type === "recording" || data.type === "captured" || data.type === "inbody"
+                 || data.type === "capture_mode") {
         onControl?.(data);
       } else {
         onResult(data);

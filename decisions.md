@@ -75,3 +75,5 @@ pausing only after 5 s of unbroken out-of-body, to achieve one decider, no
 chopped video from gate flicker, and no GPU spent on room footage, accepting
 two copies of the gate to keep in sync (JPEG mode still runs the browser
 one) and up to 5 s of room footage at the end of each in-body stretch.
+
+In the context of WebRTC-mode auto-capture (frames filed for offline review), facing a browser that decided which frame to file while only the server held that frame -- so sharpness was scored on a later picture, boxes were saved in the browser's size over the server's image, and each capture cost a round trip that could miss the frame ring -- we decided to run the same first/best rules on the server (backend/services/auto_capture.py, with the confidence slider and persistence filter re-applied there), feeding them only after each frame's boxes are sent and filing in a background worker, to achieve exact frames, matching box coordinates and zero added overlay latency, accepting a second copy of the capture rules to keep in sync (JPEG mode keeps the browser's) and timeline markers placed at arrival rather than at the frame's own moment.
