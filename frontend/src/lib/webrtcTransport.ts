@@ -30,10 +30,11 @@ export type WebrtcResult = {
   w?: number; h?: number;
 };
 
-/** Replies to commands sent with session.send(): server recording state
- *  ("recording") and filed captures ("captured"). See
- *  backend/routes/webrtc_infer.py's _handle_control. */
-export type WebrtcControl = { type: "recording" | "captured"; [k: string]: unknown };
+/** Messages that are not inference results: server recording state
+ *  ("recording"), filed captures ("captured"), and the server's in-body
+ *  verdict ("inbody" -- the server runs the gate in this mode). See
+ *  backend/routes/webrtc_infer.py's _handle_control and _gate_step. */
+export type WebrtcControl = { type: "recording" | "captured" | "inbody"; [k: string]: unknown };
 
 /** Numbers the browser itself measured -- not derived, not guessed.
  *  encodeMsPerFrame comes straight from getStats()'s outbound-rtp report
@@ -156,7 +157,7 @@ function openAttempt(opts: SessionOpts, emit: (e: AttemptEvent) => void): Attemp
         pc.setRemoteDescription({ type: "answer", sdp: data.sdp })
           .then(() => { negotiated = true; })
           .catch(() => { if (!closed) emit({ kind: "pipe", state: "failed" }); });
-      } else if (data.type === "recording" || data.type === "captured") {
+      } else if (data.type === "recording" || data.type === "captured" || data.type === "inbody") {
         onControl?.(data);
       } else {
         onResult(data);

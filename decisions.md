@@ -66,3 +66,12 @@ always-regenerable, git-visible index with zero new dependencies, accepting
 that a future style change (e.g. multi-line decorators) could make it
 silently miss entries until the map is noticed to look thin
 (documents/adr/0008-agent-map-regex-generator.md).
+
+In the context of WebRTC-mode live sessions, facing auto-record decisions
+made in the browser while the server both holds the decoded frames and
+writes the recording, we decided to run the in-body gate on the server
+(a tested port of inBody.ts) and let it drive start/pause/stop itself,
+pausing only after 5 s of unbroken out-of-body, to achieve one decider, no
+chopped video from gate flicker, and no GPU spent on room footage, accepting
+two copies of the gate to keep in sync (JPEG mode still runs the browser
+one) and up to 5 s of room footage at the end of each in-body stretch.

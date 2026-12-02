@@ -17,11 +17,14 @@ import asyncio
 import collections
 import json
 import logging
+import time
 
 from fastapi import APIRouter, WebSocket
 
 from backend import auth
 from backend.services import engine, turn_credentials
+from backend.services.auto_record import AutoRecord, Settings
+from backend.services.in_body import EVAL_INTERVAL_S, InBodyGate
 
 # The address THIS PROCESS uses to reach the TURN relay (coturn, same box).
 # Deliberately the box's PRIVATE address, not its public one -- confirmed by
@@ -64,6 +67,12 @@ RING_FRAMES = 150
 RING_BYTES = 64 * 1024 * 1024
 # Model input side when the engine doesn't say (the Modal engine).
 DEFAULT_MODEL_SIDE = 640
+# In-body verdict pushed to the browser at most this often while nothing
+# changes (it is a readout; a change is always sent at once).
+INBODY_REPORT_EVERY_S = 0.4
+# A recording the server failed to open (full disk, bad case id) is not
+# retried on every gate evaluation -- once per this long instead.
+AUTO_START_RETRY_S = 30.0
 
 
 def _model_side(eng) -> int:
@@ -119,6 +128,21 @@ class _Session:
         # frame number -> (bgr image, recording id or None, offset in it)
         self.ring: "collections.OrderedDict[int, tuple]" = collections.OrderedDict()
         self._send_lock = asyncio.Lock()
+        # Auto-record, decided here (see backend/services/auto_record.py).
+        # Inert until the browser sends its settings ({"type": "auto"}).
+        self.gate = InBodyGate()
+        self.auto = AutoRecord()
+        self.size: tuple | None = None  # what the browser says it sends
+        self.last_gate_at = 0.0
+        self.retry_start_at = 0.0
+        self.inbody_sent: tuple | None = None
+        self.inbody_sent_at = 0.0
+
+    def rec_state(self) -> str:
+        r = self.recording
+        if r is None or r.stopped:
+            return "none"
+        return "paused" if r.paused else "recording"
 
     async def send(self, payload: dict) -> None:
         # Two tasks write to this socket now (results, control replies);
@@ -205,7 +229,25 @@ async def _consume_track(track, sess: "_Session", eng) -> None:
             if frame is None:
                 continue
 
+            # Scope confirmed outside the body: no model run, and no decode
+            # either except the few frames the gate itself needs to notice
+            # the scope going back in.
+            now = time.monotonic()
+            gate_due = now - sess.last_gate_at >= EVAL_INTERVAL_S
+            if sess.auto.confirmed_out(now) and not gate_due:
+                continue
+
             img = frame.to_ndarray(format="bgr24")
+            if gate_due:
+                sess.last_gate_at = now
+                # Never let the gate take inference down with it: any error
+                # escaping here would end this whole loop.
+                try:
+                    await _gate_step(sess, img, now)
+                except Exception:
+                    log.exception("in-body gate step failed (user=%s)", sess.user)
+                if sess.auto.confirmed_out(now):
+                    continue
             # The ring keeps the FULL received frame: captures get whatever
             # size the operator chose to stream, not the model's.
             frame_id = sess.remember(img)
@@ -393,54 +435,128 @@ async def webrtc_infer_stream(websocket: WebSocket):
 
 
 async def _handle_control(sess: _Session, msg: dict) -> None:
-    """Record and capture commands from the browser.
+    """Commands from the browser.
 
-    The browser keeps all the DECIDING (auto-record's in-body rules,
-    auto-capture's first/best tiers -- the same code JPEG mode runs); the
-    server only does what it alone can: write the stream it is receiving, and
-    file the exact frame a result was computed on."""
+    Auto-record's in-body rules are decided HERE ("auto" only carries the
+    browser's switches; see _gate_step). Manual record commands and
+    auto-capture's first/best tiers still come from the browser; the server
+    writes the stream it is receiving and files the exact frame a result was
+    computed on."""
     kind = msg.get("type")
-    if kind == "record":
+    if kind == "auto":
+        _handle_auto(sess, msg)
+    elif kind == "record":
         await _handle_record(sess, msg)
     elif kind == "capture":
         await _handle_capture(sess, msg)
 
 
-async def _handle_record(sess: _Session, msg: dict) -> None:
+def _handle_auto(sess: _Session, msg: dict) -> None:
+    s = Settings.from_msg(msg)
+    if s.filter and not sess.auto.settings.filter:
+        sess.gate.reset()  # re-enabled mid-session: no stale verdict
+    sess.auto.configure(s)
+    w, h = msg.get("w"), msg.get("h")
+    if w and h:
+        sess.size = (w, h)
+
+
+async def _gate_step(sess: _Session, img, now: float) -> None:
+    """One in-body evaluation: update the verdict, apply auto-record, and
+    tell the browser (its in-body panel, box overlay and AI-health banner)."""
+    inside = sess.gate.update(img) if sess.auto.settings.filter else True
+    sess.auto.note(inside, now)
+    if sess.starting is None:
+        action = sess.auto.step(sess.rec_state(), now)
+        if action:
+            await _apply_auto(sess, action, now)
+
+    confirmed = sess.auto.confirmed_out(now)
+    state = (inside, confirmed)
+    if state != sess.inbody_sent or now - sess.inbody_sent_at >= INBODY_REPORT_EVERY_S:
+        sess.inbody_sent, sess.inbody_sent_at = state, now
+        f = sess.gate.features if sess.auto.settings.filter else None
+        await sess.send({"type": "inbody", "inside": inside, "confirmed_out": confirmed,
+                         "p": round(sess.gate.p, 4), "motion": sess.gate.motion,
+                         "f": f.as_dict() if f else None})
+
+
+async def _apply_auto(sess: _Session, action: str, now: float) -> None:
+    rec = sess.recording
+    s = sess.auto.settings
+    if action == "pause" and rec is not None:
+        rec.pause()
+        log.info("server recording %s auto-paused: out of body (user=%s)", rec.id, sess.user)
+        await _send_rec_state(sess, rec)
+    elif action == "start":
+        if rec is not None and not rec.stopped:
+            rec.resume()
+            await _send_rec_state(sess, rec)
+        elif now >= sess.retry_start_at:
+            if not await _rec_start(sess, s.case_id, s.source, sess.size):
+                sess.retry_start_at = now + AUTO_START_RETRY_S
+    elif action == "stop" and rec is not None:
+        # The procedure is over. Stopping flushes and remuxes the file, which
+        # takes a while -- so not on the frame loop.
+        sess.recording = None
+        asyncio.create_task(_rec_stop(sess, rec, "out-of-body", case_end=True))
+
+
+async def _send_rec_state(sess: _Session, rec) -> None:
+    await sess.send({"type": "recording", "state": "paused" if rec.paused else "recording",
+                     "recording_id": rec.id, "case_id": rec.case_id})
+
+
+async def _rec_start(sess: _Session, case_id: str, source: str, size) -> bool:
     from fastapi import HTTPException
     from backend.services.webrtc_recorder import ServerRecording
 
+    rec = ServerRecording(case_id, sess.user, source, size=size)
+    # Track the start while it runs. If the connection drops now, this
+    # handler is cancelled mid-await, but the thread still creates the
+    # recording; the connection's cleanup must find it and stop it, or
+    # it stays "recording" forever with 0 s of video (seen in the
+    # 2026-11-24 reconnect e2e run). shield: the start itself is never
+    # abandoned half-done.
+    fut = asyncio.ensure_future(asyncio.to_thread(rec.start))
+    sess.starting = (rec, fut)
+    try:
+        await asyncio.shield(fut)
+    except HTTPException as e:
+        sess.starting = None
+        await sess.send({"type": "recording", "state": "error", "error": str(e.detail)})
+        return False
+    except Exception as e:
+        sess.starting = None
+        log.exception("server recording failed to start (user=%s)", sess.user)
+        await sess.send({"type": "recording", "state": "error", "error": str(e)[:200]})
+        return False
+    sess.starting = None
+    sess.recording = rec
+    log.info("server recording %s started (user=%s, case=%s)", rec.id, sess.user, rec.case_id)
+    await _send_rec_state(sess, rec)
+    return True
+
+
+async def _rec_stop(sess: _Session, rec, reason: str, case_end: bool = False) -> None:
+    await asyncio.to_thread(rec.stop, reason)
+    # case_end: an out-of-body stop -- this patient is over, so the browser
+    # rotates its case id (kiosk) and the next recording files under a new one.
+    await sess.send({"type": "recording", "state": "complete", "recording_id": rec.id,
+                     "case_id": rec.case_id, "duration_ms": rec.offset_ms,
+                     "reason": reason, "case_end": case_end})
+
+
+async def _handle_record(sess: _Session, msg: dict) -> None:
+    """Manual record commands (the "Save video" switch, session stop)."""
     action = msg.get("action")
     rec = sess.recording
     if action == "start":
-        if rec is not None and not rec.stopped:
-            rec.resume()
-        else:
+        if rec is None or rec.stopped:
             source = msg.get("source") if msg.get("source") in ("camera", "screen") else "camera"
-            rec = ServerRecording(str(msg.get("case_id", "")), sess.user, source,
-                                  size=(msg.get("w"), msg.get("h")))
-            # Track the start while it runs. If the connection drops now, this
-            # handler is cancelled mid-await, but the thread still creates the
-            # recording; the connection's cleanup must find it and stop it, or
-            # it stays "recording" forever with 0 s of video (seen in the
-            # 2026-11-24 reconnect e2e run). shield: the start itself is never
-            # abandoned half-done.
-            fut = asyncio.ensure_future(asyncio.to_thread(rec.start))
-            sess.starting = (rec, fut)
-            try:
-                await asyncio.shield(fut)
-            except HTTPException as e:
-                sess.starting = None
-                await sess.send({"type": "recording", "state": "error", "error": str(e.detail)})
-                return
-            except Exception as e:
-                sess.starting = None
-                log.exception("server recording failed to start (user=%s)", sess.user)
-                await sess.send({"type": "recording", "state": "error", "error": str(e)[:200]})
-                return
-            sess.starting = None
-            sess.recording = rec
-            log.info("server recording %s started (user=%s, case=%s)", rec.id, sess.user, rec.case_id)
+            await _rec_start(sess, str(msg.get("case_id", "")), source, (msg.get("w"), msg.get("h")))
+            return
+        rec.resume()
     elif rec is None or rec.stopped:
         await sess.send({"type": "recording", "state": "idle"})
         return
@@ -450,15 +566,11 @@ async def _handle_record(sess: _Session, msg: dict) -> None:
         rec.resume()
     elif action == "stop":
         sess.recording = None
-        reason = str(msg.get("reason") or "manual")[:32]
-        await asyncio.to_thread(rec.stop, reason)
-        await sess.send({"type": "recording", "state": "complete", "recording_id": rec.id,
-                         "case_id": rec.case_id, "duration_ms": rec.offset_ms})
+        await _rec_stop(sess, rec, str(msg.get("reason") or "manual")[:32])
         return
     else:
         return
-    await sess.send({"type": "recording", "state": "paused" if rec.paused else "recording",
-                     "recording_id": rec.id, "case_id": rec.case_id})
+    await _send_rec_state(sess, rec)
 
 
 async def _handle_capture(sess: _Session, msg: dict) -> None:

@@ -6,6 +6,12 @@
  *  (backend/services/webrtc_recorder.py) and this object only sends it
  *  commands over the WebRTC signaling socket.
  *
+ *  Auto-record (start on entry, pause once surely out, stop and rotate the
+ *  case after a long exit) is decided by the SERVER in this mode -- see
+ *  backend/services/auto_record.py. So the server also starts and pauses
+ *  recordings on its own, and onServerMessage below follows whatever state
+ *  it reports rather than only what this object asked for.
+ *
  *  It deliberately has the same start/pause/resume/stop/mark shape as
  *  useSessionRecorder, so LiveCameraPlayer's applyAutoRecord -- in-body
  *  auto start/pause, out-of-body auto stop, case rotation -- drives either
@@ -34,7 +40,7 @@ export type RecorderLike = {
 
 export type ServerRecorder = RecorderLike & {
   /** Feed every message the server sends with type "recording". */
-  onServerMessage: (data: { state?: string; recording_id?: string; error?: string }) => void;
+  onServerMessage: (data: { state?: string; recording_id?: string; error?: string; case_end?: boolean }) => void;
   /** Feed the `rec` field of each inference result: where that frame sits. */
   noteMark: (rec: { id?: string; offset_ms?: number } | undefined) => void;
   snapshot: () => ServerRecSnapshot;
@@ -108,9 +114,13 @@ export function createServerRecorder(opts: {
       switch (data.state) {
         case "recording":
         case "paused":
+          // Possibly the server's own doing (auto-record): adopt it, so a
+          // later stop() is not swallowed as "nothing to stop".
+          wanted = data.state;
           set({ state: data.state, recordingId: data.recording_id ?? snap.recordingId });
           break;
         case "complete":
+          if (!snap.recordingId || snap.recordingId === data.recording_id) wanted = "idle";
           // Only clear if this is the recording we think is open -- a stop
           // reply landing after a fresh start must not wipe the new one.
           if (!snap.recordingId || snap.recordingId === data.recording_id) {

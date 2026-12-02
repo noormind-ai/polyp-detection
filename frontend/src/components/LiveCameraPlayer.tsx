@@ -158,6 +158,12 @@ const KIOSK_MAX_RECOVERIES = 3;
 // 1 minute out was the user's original call, now the default rather than a
 // fixed value -- still well short of the gap between two patients (minutes),
 // which is the case this threshold exists to separate.
+// How long out-of-body must hold, unbroken, before auto-record pauses. The
+// gate flips after ~0.4 s and was seen bouncing in and out within a second or
+// two, which paused (chopped) the video each time. Only once "out" has held
+// this long is it treated as real. Must match PAUSE_CONFIRM_S in
+// backend/services/auto_record.py, which applies the same rule in WebRTC mode.
+const OUT_OF_BODY_PAUSE_MS = 5_000;
 // Same ladder RealtimePlayer offers, so the two players behave alike. Only
 // meaningful for a file-backed source; a camera runs at whatever rate it runs.
 const SPEEDS = [0.1, 0.25, 0.5, 0.7, 1, 1.5, 2];
@@ -209,8 +215,6 @@ const HI_RING_SLOTS = MAX_IN_FLIGHT + 1;
 // A polyp that is STILL on screen is re-filed at most this often, so a long
 // look is not represented in the queue by a single frame.
 const AUTO_CAPTURE_REFRESH_MS = 8000;
-// WebRTC mode's in-body gate cadence: about the rate JPEG mode calls it at.
-const WEBRTC_GATE_EVERY_MS = 100;
 // Picture width WebRTC mode streams at -- and therefore the size the server
 // records and files captures at. WEBRTC_NATIVE (the default) sends the
 // source's own size with no browser resize at all: the server already
@@ -425,6 +429,8 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
   // patient there is nothing to detect, so the frame is never sent. The operator
   // can switch it off from the panel without restarting the session.
   const inBody = useInBodyGate();
+  const inBodyEnabledRef = useRef(inBody.enabled);
+  useEffect(() => { inBodyEnabledRef.current = inBody.enabled; }, [inBody.enabled]);
   // Second, independent gate: too blurry / too dark / too much glare to be
   // worth inferring. Its own switch, because unlike the out-of-body gate it
   // has a measured cost in true polyps and is off until someone opts in.
@@ -510,10 +516,19 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
   // auto-capture can say "file frame #N" and get the exact picture its boxes
   // were computed on -- the browser never holds that frame in this mode.
   const webrtcFrameRef = useRef<number | null>(null);
-  // In-body verdict for WebRTC mode, where every frame is inferred: captures
-  // are only filed while this is true (JPEG mode gets that for free, because
-  // it never infers an out-of-body frame at all).
+  // In-body verdict for WebRTC mode, from the SERVER's gate (it runs the
+  // in-body check on the frames it receives -- backend/services/in_body.py):
+  // captures are only filed while this is true.
   const webrtcInsideRef = useRef(true);
+  // Server says the scope is CONFIRMED out (held for PAUSE_CONFIRM_S): it has
+  // stopped running the model, so no result is owed -- the AI-health banner
+  // must not read that silence as a fault.
+  const webrtcOutRef = useRef(false);
+  // Last auto-record settings the server acknowledged receiving, as JSON, so
+  // they are re-sent only on change (or after a reconnect clears this).
+  const autoSettingsSentRef = useRef("");
+  const autoSettingsTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const sendAutoSettingsRef = useRef<(() => void) | null>(null);
   // Captures sent to the server, by ref, waiting for its "captured" reply.
   const webrtcPendingRef = useRef<Map<string, { kind: "first" | "best"; boxes: Box[]; takenAtMs: number }>>(new Map());
   const webrtcCaptureSeqRef = useRef(0);
@@ -820,7 +835,9 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
       const now = performance.now();
       // WebRTC streams continuously once open -- there is no per-frame send
       // to stamp, so an open connection IS "sending".
-      if (webrtc && connected) noteAiSent(now);
+      // ...except while the server has confirmed the scope is out of the
+      // body: it skips the model then, exactly like JPEG mode's gate.
+      if (webrtc && connected && !webrtcOutRef.current) noteAiSent(now);
       // JPEG mode keeps one frame in flight and sends nothing more until it
       // is answered -- so a frozen server stops the SENDING too. A frame
       // still awaiting its answer means a result is owed, exactly like a
@@ -1081,6 +1098,13 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
     // auto-stop check always agree on the same threshold within one frame,
     // even if the user moves the slider mid-procedure.
     const oobStopMs = getOutOfBodyStopMs();
+    applyLinkHold(insideNow, oobStopMs);
+    applyAutoRecordJpeg(insideNow, oobStopMs);
+  }
+
+  /** Bandwidth hold (uploadCoordinator.ts) from the in-body verdict. Both
+   *  transports: in WebRTC mode it is fed the SERVER's verdict. */
+  function applyLinkHold(insideNow: boolean, oobStopMs: number) {
     // Bandwidth-arbitration signal: tracks whether THIS session is actually
     // sending frames right now, not just "a live session is open" -- runs
     // unconditionally, even if autoRecordEnabled is off, because it answers
@@ -1112,6 +1136,12 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
         gateOutsideSinceRef.current = null;
       }
     }
+  }
+
+  /** JPEG mode's auto-record: the browser records, so the browser decides.
+   *  (WebRTC mode's server decides the same rules itself --
+   *  backend/services/auto_record.py.) */
+  function applyAutoRecordJpeg(insideNow: boolean, oobStopMs: number) {
 
     // Auto-record is for live sources only. Replaying a file through the
     // pipeline looks identical to the gate -- scope goes "inside the body" and
@@ -1128,7 +1158,13 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
       recordOverrideRef.current = "auto";
       setRecordOverrideState("auto");
     }
-    const want = recordOverrideRef.current === "auto" ? insideNow : recordOverrideRef.current === "on";
+    // "Out" only counts once it has held for OUT_OF_BODY_PAUSE_MS: a gate
+    // flicker must not chop the video. Same rule the server applies.
+    const surelyOut = !insideNow && outsideStartRef.current !== null
+      && Date.now() - outsideStartRef.current >= OUT_OF_BODY_PAUSE_MS;
+    const want = recordOverrideRef.current === "auto"
+      ? (insideNow || (outsideStartRef.current !== null && !surelyOut))
+      : recordOverrideRef.current === "on";
 
     // Distinguish a brief withdrawal (pause, ready to resume the SAME
     // recording -- the normal case below) from the procedure actually ending
@@ -3390,7 +3426,8 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
     setWebrtcFellBack(false);
     webrtcSendSizeRef.current = null; // set by the first draw of this loop
     const gen = ++webrtcLoopGenRef.current;
-    let lastGateAt = 0;
+    webrtcOutRef.current = false;
+    autoSettingsSentRef.current = "";
 
     const canvas = document.createElement("canvas");
 
@@ -3418,19 +3455,8 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
         canvas.getContext("2d")!.drawImage(video, srcX, srcY, srcW, srcH, 0, 0, capW, capH);
       }
       drawAnalyzedFrame(canvas, canvas, lastBoxesRef.current);
-      // In-body gate, at roughly the cadence JPEG mode evaluates it (its
-      // debounce counts calls, so 60 calls a second would make it 6x jumpier).
-      // Used for two things only: auto-record start/pause/stop, exactly as in
-      // JPEG mode, and whether a detection may be filed. It does NOT stop
-      // frames being sent -- the encoder streams continuously regardless.
-      const now = performance.now();
-      if (now - lastGateAt >= WEBRTC_GATE_EVERY_MS && serverRecRef.current) {
-        lastGateAt = now;
-        const gateCap = capW > INFER_WIDTH ? downscaleForGates(canvas) : canvas;
-        const insideNow = inBody.shouldInfer(gateCap);
-        webrtcInsideRef.current = insideNow;
-        applyAutoRecord(insideNow);
-      }
+      // No in-body gate here: in WebRTC mode the server runs it on the frames
+      // it receives and drives auto-record itself (see onControl "inbody").
       requestAnimationFrame(draw);
     };
     requestAnimationFrame(draw);
@@ -3453,14 +3479,31 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
       // on the new connection -- forget both, so auto-record starts a new
       // file and no capture asks the new server for an old frame.
       onReconnected: () => {
+        // New server session: it knows none of our switches yet, and its
+        // gate starts over (inside), so stop treating the scope as out.
+        autoSettingsSentRef.current = "";
+        webrtcOutRef.current = false;
         serverRecRef.current?.reset();
         webrtcPendingRef.current.clear();
         webrtcFrameRef.current = null;
         lastArrivalRef.current = 0; // the outage gap is not an fps sample
       },
       onControl: (data) => {
-        if (data.type === "recording") serverRecRef.current?.onServerMessage(data as Parameters<ServerRecorder["onServerMessage"]>[0]);
-        else if (data.type === "captured") void onWebrtcCaptured(data);
+        if (data.type === "recording") {
+          const msg = data as Parameters<ServerRecorder["onServerMessage"]>[0];
+          serverRecRef.current?.onServerMessage(msg);
+          // The server auto-stopped after a long out-of-body stretch: this
+          // patient is over. Same moment JPEG mode calls it (applyAutoRecordJpeg).
+          if (msg.state === "complete" && msg.case_end) onCaseEnd?.();
+        } else if (data.type === "inbody") {
+          const v = data as unknown as { inside: boolean; confirmed_out: boolean; p: number;
+            motion: number | null; f: Parameters<typeof inBody.applyRemote>[0]["f"] };
+          webrtcInsideRef.current = v.inside;
+          if (v.confirmed_out && !webrtcOutRef.current) updateBoxes([]); // no stale boxes over the room
+          webrtcOutRef.current = v.confirmed_out;
+          inBody.applyRemote(v);
+          applyLinkHold(v.inside, getOutOfBodyStopMs());
+        } else if (data.type === "captured") void onWebrtcCaptured(data);
       },
       // Same refs/state the JPEG path (ws.onmessage) populates, reused
       // as-is -- the numbers land in the exact same HUD slots so the two
@@ -3556,9 +3599,37 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
       onComplete: () => setShowRecordings(true),
     });
     setServerRec(serverRecRef.current.snapshot());
+
+    // The server decides auto-record but the switches live here. Re-checked
+    // every second and sent only when something changed -- or when the last
+    // send didn't go through (send() is false until connected, and after a
+    // reconnect, which clears autoSettingsSentRef).
+    const sendAutoSettings = () => {
+      const live = captureModeRef.current === "camera" || captureModeRef.current === "screen";
+      const size = webrtcSendSizeRef.current;
+      const msg = {
+        type: "auto",
+        enabled: autoRecordEnabledRef.current && live && !!authUserRef.current,
+        filter: inBodyEnabledRef.current,
+        stop_ms: getOutOfBodyStopMs(),
+        case_id: caseIdRef.current === "no-case" ? "" : caseIdRef.current,
+        source: captureModeRef.current === "screen" ? "screen" : "camera",
+        rotates_case: !!onCaseEnd,
+        ...(size ? { w: size.w, h: size.h } : {}),
+      };
+      const json = JSON.stringify(msg);
+      if (json !== autoSettingsSentRef.current && session.send(msg)) autoSettingsSentRef.current = json;
+    };
+    sendAutoSettingsRef.current = sendAutoSettings;
+    if (autoSettingsTimerRef.current) clearInterval(autoSettingsTimerRef.current);
+    autoSettingsTimerRef.current = setInterval(sendAutoSettings, 1000);
   }
 
   function stopLoopWebRTC() {
+    if (autoSettingsTimerRef.current) clearInterval(autoSettingsTimerRef.current);
+    autoSettingsTimerRef.current = null;
+    sendAutoSettingsRef.current = null;
+    webrtcOutRef.current = false;
     // Stop sent before close on the same socket, so the server finalizes the
     // file with a real reason rather than seeing a bare "disconnect".
     serverRecRef.current?.stop("session-stop");
@@ -5090,6 +5161,10 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
                       const on = e.target.checked;
                       autoRecordEnabledRef.current = on;
                       setAutoRecordEnabled(on);
+                      // Tell the server first, on the same socket, so its
+                      // auto-record can't reopen a recording between the
+                      // stop below and the next periodic settings send.
+                      sendAutoSettingsRef.current?.();
                       if (!on) serverRecRef.current?.stop("manual");
                     }} />
                   {t("Save video")}

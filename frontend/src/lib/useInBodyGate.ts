@@ -32,6 +32,9 @@ export interface InBodyGateState {
   events: InBodyEvent[];
   /** Call with the frame about to be sent. False => skip it, don't infer. */
   shouldInfer: (source: CanvasImageSource) => boolean;
+  /** WebRTC mode: the SERVER runs the gate (backend/services/in_body.py, a
+   *  port of inBody.ts). Feed its verdicts here so the panel shows them. */
+  applyRemote: (v: { inside: boolean; p: number; f: InBodyFeatures | null; motion: number | null }) => void;
   reset: () => void;
 }
 
@@ -126,8 +129,28 @@ export function useInBodyGate(): InBodyGateState {
     return now;
   }, []);
 
+  const remoteInsideRef = useRef(true);
+  const applyRemote = useCallback((v: { inside: boolean; p: number; f: InBodyFeatures | null; motion: number | null }) => {
+    if (!enabledRef.current) return;
+    setP(v.p);
+    setMetrics(v.f);
+    setMotion(v.motion);
+    if (v.f) {
+      const e = explain(v.f, v.motion);
+      setTerms(e.terms);
+      setZ(e.z);
+      setTooDark(e.tooDark);
+    }
+    if (v.inside !== remoteInsideRef.current) {
+      remoteInsideRef.current = v.inside;
+      setInside(v.inside);
+      setEvents((e) => [{ at: Date.now(), inside: v.inside, p: v.p }, ...e].slice(0, MAX_EVENTS));
+      logTransition(v.inside, v.p, v.f);
+    }
+  }, []);
+
   return { enabled, setEnabled, inside, p, metrics, motion, terms, z, tooDark,
-           skipped, events, shouldInfer, reset };
+           skipped, events, shouldInfer, applyRemote, reset };
 }
 
 function logTransition(inside: boolean, p: number, f: InBodyFeatures | null) {

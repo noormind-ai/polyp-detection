@@ -113,7 +113,13 @@ function thumbnail(source: CanvasImageSource): ImageData | null {
 export function features(source: CanvasImageSource): InBodyFeatures | null {
   const img = thumbnail(source);
   if (!img) return null;
-  const d = img.data;
+  return featuresFromPixels(img.data);
+}
+
+/** The arithmetic of features(), on raw RGBA bytes. Split out so the server's
+ *  port (backend/services/in_body.py) can be checked against it on identical
+ *  pixels -- see backend/tests/test_in_body.py. */
+export function featuresFromPixels(d: ArrayLike<number>): InBodyFeatures {
 
   let n = 0, sumR = 0, sumG = 0, sumB = 0, sumS = 0, sumV = 0;
   // Separate accumulator: mean-normalized-red is a mean of per-pixel ratios,
