@@ -47,7 +47,8 @@ _room_stats: dict[str, dict] = {}
 _stop_requested: set[str] = set()
 
 
-def mark_room_active(case_id: str, engine: str, user: str | None = None) -> None:
+def mark_room_active(case_id: str, engine: str, user: str | None = None,
+                     transport: str = "ws") -> dict:
     """Called once when a real live-camera session's websocket opens (see
     infer.py's infer_stream) — this is what makes a session show up in the
     spectator lobby. Never called for file-replay sessions (/ws/infer-file):
@@ -55,10 +56,17 @@ def mark_room_active(case_id: str, engine: str, user: str | None = None) -> None
 
     `user` is who to show when a second operator finds this room already open
     (see /api/sessions/active) -- optional only because older call sites may
-    not have a user handy; a room with it unset just shows as unattributed."""
-    _active_rooms[case_id] = {
+    not have a user handy; a room with it unset just shows as unattributed.
+
+    `transport` is "webrtc" for a room registered by webrtc_infer.py. Those
+    are listed for spectators only, not in /api/sessions/active: that
+    endpoint's "stop" button relies on a polling loop only /ws/infer has."""
+    room = {
         "case_id": case_id, "started_at": time.time(), "engine": engine, "user": user,
+        "transport": transport,
     }
+    _active_rooms[case_id] = room
+    return room
 
 
 def mark_room_inactive(case_id: str) -> None:
@@ -66,6 +74,15 @@ def mark_room_inactive(case_id: str) -> None:
     _room_stats.pop(case_id, None)
     _stats_log_at.pop(case_id, None)
     _stop_requested.discard(case_id)
+
+
+def mark_room_inactive_if_mine(case_id: str, room: dict) -> None:
+    """mark_room_inactive, but only if `room` (what mark_room_active
+    returned) is still the registered one. A WebRTC session that rebuilds
+    its connection opens the new one under the same case_id before the old
+    one finishes cleaning up; the old one must not unlist the new one."""
+    if _active_rooms.get(case_id) is room:
+        mark_room_inactive(case_id)
 
 
 def request_stop(case_id: str) -> None:

@@ -22,7 +22,7 @@ import time
 from fastapi import APIRouter, WebSocket
 
 from backend import auth
-from backend.services import engine, turn_credentials
+from backend.services import engine, spectate_bus, turn_credentials
 from backend.services.auto_capture import AutoCapture, CaptureSettings, sharpness
 from backend.services.auto_record import AutoRecord, Settings
 from backend.services.in_body import EVAL_INTERVAL_S, InBodyGate
@@ -79,6 +79,13 @@ AUTO_START_RETRY_S = 30.0
 # wrong; past it frames are dropped rather than held in memory (~1.2 MB each
 # at 720x576).
 CAPTURE_QUEUE_MAX = 30
+# JPEG quality for the copy sent to spectators -- same as the browser's own
+# frames in JPEG mode, which is what the spectator view was built around.
+SPECTATE_JPEG_QUALITY = 85
+
+# Keeps references to in-flight spectator sends so asyncio can't garbage
+# collect them mid-flight (same reason as infer.py's _spectate_tasks).
+_spectate_tasks: set[asyncio.Task] = set()
 
 
 def _model_side(eng) -> int:
@@ -123,9 +130,15 @@ class _Session:
     """State shared between the frame loop and the control-message loop of
     one WebRTC connection. Single event loop, so no locking beyond `send`."""
 
-    def __init__(self, websocket: WebSocket, user: str):
+    def __init__(self, websocket: WebSocket, user: str, case_id: str | None = None):
         self.websocket = websocket
         self.user = user
+        # From ?case_id= at connect time: the key spectators watch this
+        # session under. None = nobody can spectate it (older client).
+        self.case_id = case_id
+        # One spectator send in flight at most; a frame that arrives while
+        # one is still going is simply not mirrored (see _spectate_feed).
+        self.spectate_busy = False
         self.recording = None  # webrtc_recorder.ServerRecording while one is open
         # (recording, future) while a start is still running in its worker
         # thread -- see _handle_record and the cleanup in webrtc_infer_stream.
@@ -285,6 +298,8 @@ async def _consume_track(track, sess: "_Session", eng) -> None:
                 log.error("webrtc frame inference error (user=%s): %s", user, e)
                 await sess.send({"error": str(e)[:200]})
                 continue
+            # Boxes in `small`'s own pixels, for the spectator copy below.
+            model_boxes = detections
             if back != 1.0:
                 detections = _scale_boxes(detections, back)
 
@@ -304,6 +319,8 @@ async def _consume_track(track, sess: "_Session", eng) -> None:
             # Only AFTER the boxes are on their way, and only a queue put:
             # auto-capture never adds to the live overlay's latency.
             _capture_feed(sess, detections, img, frame_id, now)
+            # Same rule for spectators: after the boxes, never awaited here.
+            _spectate_feed(sess, small, model_boxes, timing)
             if n % FRAME_LOG_EVERY == 0:
                 log.info("webrtc frame %d inferred (user=%s)", n, user)
     except Exception:
@@ -311,6 +328,49 @@ async def _consume_track(track, sess: "_Session", eng) -> None:
     finally:
         recv_task.cancel()
         log.info("webrtc inference loop ended after %d frames (user=%s)", n, user)
+
+
+def _spectate_feed(sess: "_Session", img, boxes: list, timing: dict) -> None:
+    """Mirror one inferred frame to spectators of this case, the way
+    infer.py's _stream_frames does for JPEG mode. Spectators never see the
+    WebRTC video itself, so the picture is re-encoded here: the model-sized
+    frame (`img`), with boxes in its own pixels -- the spectator draws them
+    on the picture as sent.
+
+    Costs one dict lookup when nobody is watching. Otherwise starts a task
+    and returns: the JPEG encode runs on a worker thread, and a frame is
+    skipped while the previous send is still going, so a slow spectator can
+    never back up or slow the live loop."""
+    case_id = sess.case_id
+    if not case_id or sess.spectate_busy or not spectate_bus.has_subscribers(case_id):
+        return
+    payload = {
+        "boxes": boxes,
+        "timing": timing,
+        "sent_at_ms": int(time.time() * 1000),
+        "room_stats": spectate_bus.get_room_stats(case_id),
+    }
+    sess.spectate_busy = True
+    task = asyncio.create_task(_spectate_send(sess, case_id, img, payload))
+    _spectate_tasks.add(task)
+    task.add_done_callback(_spectate_tasks.discard)
+
+
+def _encode_spectate_jpeg(img) -> bytes | None:
+    import cv2
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, SPECTATE_JPEG_QUALITY])
+    return buf.tobytes() if ok else None
+
+
+async def _spectate_send(sess: "_Session", case_id: str, img, payload: dict) -> None:
+    try:
+        jpeg = await asyncio.to_thread(_encode_spectate_jpeg, img)
+        if jpeg:
+            await spectate_bus.broadcast(case_id, payload, jpeg)
+    except Exception:
+        log.warning("spectate send failed for case %s", case_id, exc_info=True)
+    finally:
+        sess.spectate_busy = False
 
 
 @router.websocket("/ws/webrtc-infer")
@@ -381,7 +441,20 @@ async def webrtc_infer_stream(websocket: WebSocket):
     # ports -- that's what the TURN entry above is actually for.
     pc = RTCPeerConnection(RTCConfiguration(iceServers=ice_servers))
     track_task: asyncio.Task | None = None
-    sess = _Session(websocket, user)
+    # The browser already sends its case id (LiveCameraPlayer.tsx). A bad
+    # one just means no spectating -- never a reason to refuse the session.
+    case_id = websocket.query_params.get("case_id") or None
+    if case_id:
+        try:
+            from backend.routes.feedback import _check_id
+            _check_id(case_id, "case_id")
+        except Exception:
+            case_id = None
+    sess = _Session(websocket, user, case_id)
+    # Lists this session in the spectator lobby (spectators only -- see
+    # spectate_bus.mark_room_active's `transport`).
+    room = (spectate_bus.mark_room_active(case_id, engine_name, user, transport="webrtc")
+            if case_id else None)
 
     @pc.on("track")
     def on_track(track):
@@ -436,6 +509,8 @@ async def webrtc_infer_stream(websocket: WebSocket):
     except Exception as e:
         log.info("webrtc session ended (user=%s): %s", user, e)
     finally:
+        if room is not None:
+            spectate_bus.mark_room_inactive_if_mine(case_id, room)
         if track_task:
             track_task.cancel()
         if sess.capture_worker is not None:

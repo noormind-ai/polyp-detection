@@ -138,8 +138,11 @@ async def sessions_active(user: str = Depends(require_user)):
 
     In-memory, same as the rest of spectate_bus: a backend restart forgets
     active rooms, and only label=="live" sessions are tracked here -- a
-    file replay never calls mark_room_active."""
-    return {"rooms": spectate_bus.list_active_rooms()}
+    file replay never calls mark_room_active. WebRTC rooms are left out:
+    they are registered only so spectators can find them, and the stop
+    request below is polled only by /ws/infer's loop."""
+    return {"rooms": [r for r in spectate_bus.list_active_rooms()
+                      if r.get("transport") != "webrtc"]}
 
 
 @router.post("/sessions/{case_id}/stop")
