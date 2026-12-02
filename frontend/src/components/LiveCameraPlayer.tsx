@@ -3501,10 +3501,11 @@ export default function LiveCameraPlayer({ caseId, onStop, onActivity, wsPath = 
         setWebrtcStatus(status);
         if (status === "fallback") fallBackToJpeg();
       },
-      // A fresh connection replaced a lost one. The server already closed
-      // the old recording ("disconnect") and its frame numbers mean nothing
-      // on the new connection -- forget both, so auto-record starts a new
-      // file and no capture asks the new server for an old frame.
+      // A fresh connection replaced a lost one. The server is holding the
+      // old recording, and its frame numbers mean nothing on the new
+      // connection -- forget both, so auto-record asks to start again (the
+      // server then continues the held file for this case) and no capture
+      // asks the new server for an old frame.
       onReconnected: () => {
         // New server session: it knows none of our switches yet, and its
         // gate starts over (inside), so stop treating the scope as out.

@@ -79,6 +79,12 @@ AUTO_START_RETRY_S = 30.0
 # wrong; past it frames are dropped rather than held in memory (~1.2 MB each
 # at 720x576).
 CAPTURE_QUEUE_MAX = 30
+# How long a recording cut off by a dropped connection is held open for the
+# browser to reconnect and continue it. Closing it at once split one
+# procedure into several files, one per drop (seen 2026-12-02: one case in
+# 4 pieces). Must stay under recordings.STALE_AFTER_S, or a held recording is
+# listed as "interrupted" while it waits.
+RECONNECT_GRACE_S = 90.0
 
 
 def _model_side(eng) -> int:
@@ -454,7 +460,7 @@ async def webrtc_infer_stream(websocket: WebSocket):
                 pass  # it failed to start: nothing to close
         if sess.recording is not None and not sess.recording.stopped:
             rec, sess.recording = sess.recording, None
-            await asyncio.to_thread(rec.stop, "disconnect")
+            _park(sess.user, rec)
         await pc.close()
 
 
@@ -534,9 +540,58 @@ async def _send_rec_state(sess: _Session, rec) -> None:
                      "recording_id": rec.id, "case_id": rec.case_id})
 
 
+# (user, case id) -> (recording, task that closes it when the wait runs out).
+# Recordings whose connection dropped, waiting for the browser to come back.
+_parked: dict = {}
+
+
+def _park(user: str, rec) -> None:
+    """Hold a recording whose connection dropped, instead of closing it. A
+    reconnect for the same case continues it (_unpark); otherwise it closes
+    as "disconnect" after RECONNECT_GRACE_S, the same as before this existed.
+    The outage itself is not in the file -- nothing arrived -- so the video
+    jumps straight from before the drop to after it."""
+    rec.pause()
+    key = (user, rec.case_id)
+    old = _parked.pop(key, None)
+    if old is not None:  # cannot normally happen; never leave one open
+        old[1].cancel()
+        asyncio.create_task(asyncio.to_thread(old[0].stop, "disconnect"))
+
+    async def expire():
+        await asyncio.sleep(RECONNECT_GRACE_S)
+        if _parked.get(key, (None,))[0] is rec:
+            del _parked[key]
+            await asyncio.to_thread(rec.stop, "disconnect")
+
+    _parked[key] = (rec, asyncio.create_task(expire()))
+    log.info("server recording %s held %.0fs for a reconnect (user=%s)",
+             rec.id, RECONNECT_GRACE_S, user)
+
+
+def _unpark(user: str, case_id: str):
+    """The held recording for this user and case, taken back, or None."""
+    entry = _parked.pop((user, case_id), None)
+    if entry is None:
+        return None
+    rec, task = entry
+    task.cancel()
+    if rec.stopped:
+        return None
+    return rec
+
+
 async def _rec_start(sess: _Session, case_id: str, source: str, size) -> bool:
     from fastapi import HTTPException
     from backend.services.webrtc_recorder import ServerRecording
+
+    held = _unpark(sess.user, case_id)
+    if held is not None:
+        held.resume()
+        sess.recording = held
+        log.info("server recording %s continued after a reconnect (user=%s)", held.id, sess.user)
+        await _send_rec_state(sess, held)
+        return True
 
     rec = ServerRecording(case_id, sess.user, source, size=size)
     # Track the start while it runs. If the connection drops now, this

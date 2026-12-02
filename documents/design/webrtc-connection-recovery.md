@@ -94,8 +94,8 @@ Cheapest fix first; climb only if it fails.
 | 4. Fall back | 4 attempts in a row reached the server (WebSocket opened) but the video pipe never connected, or server says WebRTC isn't installed | switch this session to JPEG mode, show that it switched; JPEG mode reconnects forever on its own |
 
 Server side: when the server's own video pipe reaches `failed`, it closes the
-WebSocket, so the browser learns at once and the server finalizes the
-recording instead of holding it open.
+WebSocket, so the browser learns at once and the server stops writing to
+the dead pipe (the recording is held for a reconnect -- see section 3).
 
 Attempts that can't reach the server at all do **not** count toward the
 fallback. A backend restart refuses connections for 10–20 s; counting those
@@ -142,11 +142,16 @@ forever.
 
 ## 3. Effect on recording and captures
 
-Server-side recording (WebRTC mode) belongs to one connection. On a rebuild:
+Server-side recording (WebRTC mode) outlives a dropped connection. On a rebuild:
 
-- the server finalizes the open recording with reason `disconnect`;
-- the browser resets its recorder state, so the auto-record rules start a
-  **new** recording on the next in-body frame;
+- the server pauses the open recording and holds it for 90 s
+  (`RECONNECT_GRACE_S`) instead of closing it;
+- the browser resets its recorder state, so the auto-record rules ask to
+  start on the next in-body frame -- and the server hands back the **held**
+  recording for the same user and case, so one procedure stays one file
+  (changed 2026-12-02: closing at once split one case into 4 files). The
+  outage is not in the video; it jumps from before the drop to after it;
+- nobody reconnects within 90 s: it is closed with reason `disconnect`;
 - frame numbers restart per connection, so pending "file frame #N" captures
   from the old connection are dropped.
 
