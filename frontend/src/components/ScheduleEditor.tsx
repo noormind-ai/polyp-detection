@@ -64,6 +64,51 @@ function SlotsEditor({ slots, onChange }: { slots: Slot[]; onChange: (s: Slot[])
   );
 }
 
+// --- Jalali (Shamsi) helpers. The browser knows the calendar; it just cannot parse it. ---
+const jFmt = new Intl.DateTimeFormat("en-u-ca-persian", { year: "numeric", month: "numeric", day: "numeric" });
+function jParts(d: Date) {
+  const p = jFmt.formatToParts(d);
+  const n = (t: string) => parseInt(p.find((x) => x.type === t)!.value, 10);
+  return { y: n("year"), m: n("month"), d: n("day") };
+}
+function fromJalali(y: number, m: number, d: number): Date {
+  const x = new Date(y + 621, 2, 18);          // a few days before Nowruz of that year
+  for (let i = 0; i < 400; i++, x.setDate(x.getDate() + 1)) {
+    const j = jParts(x);
+    if (j.y === y && j.m === m && j.d === d) return new Date(x);
+  }
+  return new Date(NaN);
+}
+
+/** Day / month / year dropdowns in the Shamsi calendar. Ignores impossible dates (e.g. 31 Esfand in a short year). */
+function JalaliPicker({ value, onChange }: { value: Date; onChange: (d: Date) => void }) {
+  const { lang } = useLanguage();
+  const j = jParts(value);
+  const nf = new Intl.NumberFormat(lang === "fa" ? "fa-IR" : "en", { useGrouping: false });
+  const monthName = (m: number) =>
+    new Intl.DateTimeFormat(lang === "fa" ? "fa-IR-u-ca-persian" : "en-u-ca-persian", { month: "long" })
+      .format(fromJalali(j.y, m, 1));
+  const change = (y: number, m: number, d: number) => {
+    const r = fromJalali(y, m, d);
+    if (!isNaN(r.getTime())) onChange(r);
+  };
+  const sel = "bg-gray-900 border border-gray-700 rounded px-2 py-1";
+  const thisYear = jParts(new Date()).y;
+  return (
+    <span className="inline-flex gap-1">
+      <select className={sel} value={j.d} onChange={(e) => change(j.y, j.m, +e.target.value)}>
+        {Array.from({ length: 31 }, (_, i) => i + 1).map((v) => <option key={v} value={v}>{nf.format(v)}</option>)}
+      </select>
+      <select className={sel} value={j.m} onChange={(e) => change(j.y, +e.target.value, j.d)}>
+        {Array.from({ length: 12 }, (_, i) => i + 1).map((v) => <option key={v} value={v}>{monthName(v)}</option>)}
+      </select>
+      <select className={sel} value={j.y} onChange={(e) => change(+e.target.value, j.m, j.d)}>
+        {[thisYear - 2, thisYear - 1, thisYear, thisYear + 1].map((v) => <option key={v} value={v}>{nf.format(v)}</option>)}
+      </select>
+    </span>
+  );
+}
+
 const btn = "text-sm px-3 py-1.5 rounded-lg border border-gray-700 text-gray-300 hover:text-white hover:border-gray-500";
 
 export default function ScheduleEditor() {
@@ -74,15 +119,22 @@ export default function ScheduleEditor() {
 
   const [routine, setRoutine] = useState<RoutineSlot[]>([]);
   const [msg, setMsg] = useState("");
-  const [weekStart, setWeekStart] = useState(() => saturdayOf(new Date()));
+  const [from, setFrom] = useState(() => saturdayOf(new Date()));
+  const [to, setTo] = useState(() => addDays(saturdayOf(new Date()), 6));
+  const [onlyChanged, setOnlyChanged] = useState(false);
   const [days, setDays] = useState<Day[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState<Slot[]>([]);
   const [note, setNote] = useState("");
 
-  const loadWeek = useCallback(() =>
-    call(`/week?start=${iso(weekStart)}`).then((j) => setDays(j.days)).catch((e) => setMsg(e.message)),
-  [weekStart]);
+  const loadWeek = useCallback(() => {
+    const n = Math.round((to.getTime() - from.getTime()) / 86400000) + 1;
+    if (n < 1) { setDays([]); setMsg(t("The end date is before the start date.")); return Promise.resolve(); }
+    if (n > 400) { setDays([]); setMsg(t("Pick a shorter range (up to 400 days).")); return Promise.resolve(); }
+    setMsg("");
+    return call(`/week?start=${iso(from)}&days=${n}`).then((j) => setDays(j.days)).catch((e) => setMsg(e.message));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [from, to]);
 
   useEffect(() => { call("/routine").then((j) => setRoutine(j.slots)).catch((e) => setMsg(e.message)); }, []);
   useEffect(() => { setEditing(null); loadWeek(); }, [loadWeek]);
@@ -129,17 +181,29 @@ export default function ScheduleEditor() {
       </section>
 
       <section>
-        <h2 className="text-lg font-semibold mb-1">{t("Week by week")}</h2>
+        <h2 className="text-lg font-semibold mb-1">{t("Day by day")}</h2>
         <p className="text-gray-500 text-sm mb-3">
-          {t("Change a single day, in any week, including past ones. The routine stays the same.")}
+          {t("Pick any dates, past ones too. Change a single day, or tick the box to see only the days you changed.")}
         </p>
-        <div className="flex items-center gap-2 mb-3" dir="ltr">
-          <button className={btn} onClick={() => setWeekStart(addDays(weekStart, -7))}>‹</button>
-          <button className={btn} onClick={() => setWeekStart(saturdayOf(new Date()))}>{t("This week")}</button>
-          <button className={btn} onClick={() => setWeekStart(addDays(weekStart, 7))}>›</button>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 mb-3">
+          <button className={btn} onClick={() => { const f = saturdayOf(new Date()); setFrom(f); setTo(addDays(f, 6)); }}>
+            {t("This week")}
+          </button>
+          <button className={btn} onClick={() => { setFrom(addDays(from, -7)); setTo(addDays(to, -7)); }}>‹ {t("Previous week")}</button>
+          <button className={btn} onClick={() => { setFrom(addDays(from, 7)); setTo(addDays(to, 7)); }}>{t("Next week")} ›</button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 mb-3">
+          <span className="text-sm text-gray-400">{t("From")}</span>
+          <JalaliPicker value={from} onChange={setFrom} />
+          <span className="text-sm text-gray-400">{t("To")}</span>
+          <JalaliPicker value={to} onChange={setTo} />
+          <label className="flex items-center gap-2 text-sm text-gray-300 ms-2">
+            <input type="checkbox" checked={onlyChanged} onChange={(e) => setOnlyChanged(e.target.checked)} />
+            {t("Only changed days")}
+          </label>
         </div>
         <div className="divide-y divide-gray-800 border border-gray-800 rounded-lg">
-          {days.map((d) => (
+          {days.filter((d) => !onlyChanged || d.source === "exception").map((d) => (
             <div key={d.date} className={`p-3 ${d.date === today ? "bg-gray-900" : ""}`}>
               <div className="flex flex-wrap items-center gap-3">
                 <div className="w-28">{t(NAMES[d.weekday])}</div>
@@ -178,6 +242,8 @@ export default function ScheduleEditor() {
               )}
             </div>
           ))}
+          {onlyChanged && !days.some((d) => d.source === "exception") &&
+            <p className="p-3 text-sm text-gray-500">{t("No changes in this period.")}</p>}
         </div>
       </section>
     </div>

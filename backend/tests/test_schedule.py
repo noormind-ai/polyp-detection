@@ -58,6 +58,14 @@ def test_week_uses_routine_then_exception_override(client):
     assert days[0]["source"] == "routine" and len(days[0]["slots"]) == 1
 
 
+def test_week_accepts_a_longer_range_and_caps_it(client):
+    client.put("/api/schedule/exceptions/2026-12-10", json={"slots": [], "note": "trip"})
+    days = client.get("/api/schedule/week", params={"start": "2026-12-02", "days": 16}).json()["days"]
+    assert len(days) == 16 and days[-1]["date"] == "2026-12-17"
+    assert [d["date"] for d in days if d["source"] == "exception"] == ["2026-12-10"]
+    assert client.get("/api/schedule/week", params={"start": "2026-12-02", "days": 5000}).status_code == 422
+
+
 def test_past_dates_can_be_edited(client):
     r = client.put("/api/schedule/exceptions/2020-01-06", json={"slots": [{"start": "08:00", "end": "09:00"}]})
     assert r.status_code == 200

@@ -4,7 +4,7 @@ Each signed-in doctor manages their own schedule.
 
 GET    /api/schedule/routine           the weekly routine
 PUT    /api/schedule/routine           replace the whole routine
-GET    /api/schedule/week?start=DATE   what actually applies on 7 days from DATE
+GET    /api/schedule/week?start=DATE[&days=N]   what applies on N days (default 7) from DATE
 PUT    /api/schedule/exceptions/DATE   override one date (empty slots = off that day)
 DELETE /api/schedule/exceptions/DATE   go back to the routine for that date
 
@@ -26,6 +26,7 @@ router = APIRouter(prefix="/schedule")
 
 _TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 MAX_NOTE = 200
+MAX_DAYS = 400   # the page can show a long range, e.g. "since the start of the year"
 
 
 class Slot(BaseModel):
@@ -132,11 +133,12 @@ def save_routine(body: RoutineBody, user: str = Depends(require_user)):
 
 
 @router.get("/week")
-def read_week(start: str = Query(...), user: str = Depends(require_user)):
+def read_week(start: str = Query(...), days: int = Query(7, ge=1, le=MAX_DAYS),
+              user: str = Depends(require_user)):
     first = _parse_date(start)
     con = db.connect()
     try:
-        return {"days": get_week(con, user, first)}
+        return {"days": get_week(con, user, first, days)}
     finally:
         con.close()
 
