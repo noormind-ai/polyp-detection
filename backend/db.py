@@ -136,6 +136,29 @@ CREATE TABLE IF NOT EXISTS review_events (
 );
 CREATE INDEX IF NOT EXISTS ix_review_events_capture
   ON review_events(case_id, filename, created_at);
+
+-- Clinic working hours, per signed-in doctor. See routes/schedule.py.
+-- The weekly routine: one row per time block. weekday is Python's
+-- (Monday=0 .. Sunday=6); times are 'HH:MM'. Several blocks per day are fine.
+CREATE TABLE IF NOT EXISTS schedule_routine (
+  username TEXT NOT NULL,
+  weekday  INTEGER NOT NULL CHECK (weekday BETWEEN 0 AND 6),
+  start    TEXT NOT NULL,
+  end      TEXT NOT NULL,
+  PRIMARY KEY (username, weekday, start)
+);
+
+-- A one-date override. It REPLACES that day's routine entirely: slots is a JSON
+-- list of {start,end}, and an empty list means "not in clinic that day". Kept
+-- as a whole-day replacement, not a diff, so what the doctor typed is exactly
+-- what applies -- no rules for combining it with the routine.
+CREATE TABLE IF NOT EXISTS schedule_exceptions (
+  username TEXT NOT NULL,
+  date     TEXT NOT NULL,      -- ISO 'YYYY-MM-DD' (Gregorian; the UI shows Jalali)
+  slots    TEXT NOT NULL,
+  note     TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (username, date)
+);
 """
 
 # Columns added after the first deployment. CREATE TABLE IF NOT EXISTS will not
