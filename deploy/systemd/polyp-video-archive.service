@@ -1,0 +1,11 @@
+[Unit]
+Description=Move finished polyp recordings to the NFS archive (/mnt/noormind)
+RequiresMountsFor=/mnt/noormind
+
+[Service]
+Type=oneshot
+User=fati
+Group=fati
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/bin/python3 /home/fati/noormind/polyp-detection/tools/move_videos_to_archive.py --run

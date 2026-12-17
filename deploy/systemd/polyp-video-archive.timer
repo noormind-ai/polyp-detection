@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly move of polyp recordings to the NFS archive
+
+[Timer]
+# 20:00 UTC = 23:30 Asia/Tehran (no DST in Iran). Clinic recordings end ~20:50 local.
+OnCalendar=*-*-* 20:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
