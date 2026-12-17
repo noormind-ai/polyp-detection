@@ -829,4 +829,27 @@ export const FA: Record<string, string> = {
   "Experimental: sends video via WebRTC instead of per-frame JPEG. The server records the video and files captures itself. Pick before starting.":
     "آزمایشی: ویدیو را به‌جای فریم‌به‌فریم JPEG از طریق WebRTC می‌فرستد. سرور خودش ویدیو را ضبط و تصاویر را ثبت می‌کند. پیش از شروع انتخاب کنید.",
 
+
+  // --- Clinic hours page (/schedule) ---
+  "Clinic hours": "ساعات کار در کلینیک",
+  "Weekly routine": "برنامهٔ ثابت هفتگی",
+  "Your usual hours, repeated every week.": "ساعات معمول شما که هر هفته تکرار می‌شود.",
+  "Week by week": "هفته به هفته",
+  "Change a single day, in any week, including past ones. The routine stays the same.":
+    "یک روز را در هر هفته‌ای، حتی هفته‌های گذشته، تغییر دهید. برنامهٔ ثابت تغییری نمی‌کند.",
+  "+ Add hours": "+ افزودن ساعت",
+  "Save routine": "ذخیرهٔ برنامهٔ ثابت",
+  "Save this day": "ذخیرهٔ این روز",
+  "Not in clinic": "در کلینیک نیستم",
+  "Not in clinic this day": "این روز در کلینیک نیستم",
+  "Back to routine": "بازگشت به برنامهٔ ثابت",
+  "Note (optional)": "یادداشت (اختیاری)",
+  "Changed": "تغییر یافته",
+  "Saved": "ذخیره شد",
+  "Monday": "دوشنبه", "Tuesday": "سه‌شنبه", "Wednesday": "چهارشنبه", "Thursday": "پنجشنبه",
+  "Friday": "جمعه", "Saturday": "شنبه", "Sunday": "یکشنبه",
+  "Back": "بازگشت",
+  "Edit": "ویرایش",
+  "This week": "این هفته",
+
 };
