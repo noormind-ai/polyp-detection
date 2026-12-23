@@ -183,6 +183,12 @@ function RecordingCard({ b, r }: { b: Batch; r: Rec }) {
       )}
 
       <div>
+        {p.status === "done" && (
+          <a href={`/labeling/label?b=${encodeURIComponent(b.batch)}&r=${encodeURIComponent(r.recording_id)}&c=${encodeURIComponent(r.case_id)}`}
+             className="text-sm px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 me-2 inline-block">
+            {t("Label this video")}
+          </a>
+        )}
         <button onClick={() => setShowVideo(v => !v)}
                 className="text-sm px-3 py-1.5 rounded-lg border border-gray-700 hover:border-gray-500">
           {showVideo ? t("Hide video") : t("Play original video")}

@@ -1,6 +1,6 @@
 # Plan: label our videos to measure (and fix) late polyp detection
 
-Status: **draft, not started**. Written 2026-12-23. Open questions at the bottom.
+Status: **steps 0–2 done** (2026-12-23); step 3 (labeling) is next. Written 2026-12-23. Open questions at the bottom.
 
 ## Problem
 
@@ -66,10 +66,34 @@ Then use that number to compare fixes: settings changes, other models, fine-tuni
 |---|---|---|---|
 | 0 | Pick videos: in range, longer than 5 min, newest first, take 5 | A list | ~10 min |
 | 1 | Offline run on the server: decode frames, save all detections down to score ~0.05, progress page | One results file per video | ~½ day to build, ~30 min to run |
-| 2 | Labeling page: score-over-time strip, markers for doctor actions, step frame by frame with arrow keys, draw a box, buttons for "first visible", "removed", "not a polyp" | Labeling tool | ~1 day |
+| 2 | Labeling page (done: `/labeling/label`, see below) | Labeling tool | ~1 day |
 | 3 | Label the 5 videos (user) | About 10–20 polyps | ~1–2 h |
 | 4 | Report: delay per polyp at the current settings vs. lower thresholds, plus false alarms | First real answer | ~1 h |
 | 5 | Decide: settings fix, then try other models on the same test set (our YOLO11m first, it's free), then fine-tune once ~50+ polyps are labeled | Next plan | — |
+
+### The labeling page (step 2, built 2026-12-23)
+
+`/labeling` → "Label this video" on a finished recording. Code:
+`frontend/src/components/LabelingWorkspace.tsx`, logic in `frontend/src/lib/labeling.ts`,
+API in `backend/routes/labeling.py`.
+
+- Plays the **original full-size recording**, streamed (the existing recordings video
+  endpoint). Frame numbers come from the model run's own per-frame timestamps, so frame N on
+  the page is frame N in the model's output. "Model's frame" shows the saved JPEG over the
+  video to check they match.
+- **Candidate list:** the model's boxes at or above a threshold you set with a slider, linked
+  across nearby frames into one entry per polyp, sorted by score. Click one: the video jumps
+  to its best frame.
+- Play forward, decide by eye: **Valid polyp** or **Not a polyp** (goes to the false-alarm list).
+- For a valid polyp, find where it first appears, two ways that work together:
+  **Track back** (optical flow from `video-label`, copied as `backend/services/propagate.py`,
+  follows the box back until it loses it, up to 900 frames per run, and draws the tracked box on
+  every frame, also while playing), and stepping frame by frame with ←/→.
+  Then **Set first visible** on the right frame.
+- Every frame shows all model boxes with scores, including the low ones the live app hid
+  (dashed). The zoom strip shows ±10 s of per-frame scores around the playhead.
+- Polyps the model missed: "Add a polyp the model missed", draw a box, track back.
+- Saved after every change to `labels.json` next to the batch output (NFS, stays on the server).
 
 ### What gets labeled for each polyp
 

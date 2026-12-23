@@ -65,3 +65,49 @@ def test_rejects_path_tricks(client):
                 "/api/labeling/batch1/rec1/preview/.hidden",
                 "/api/labeling/..%2F..%2Fetc/rec1/scores"):
         assert client.get(url).status_code in (400, 404)
+
+
+def test_detections_include_every_box_and_the_crop(client):
+    d = client.get("/api/labeling/batch1/rec1/detections").json()
+    assert d["t_ms"] == [0.0, 70.0]
+    assert d["boxes"] == [[], [[1, 2, 3, 4, 0.2], [1, 2, 3, 4, 0.6]]]
+    assert d["rect"]["x"] == 552
+
+
+def test_labels_round_trip(client, tmp_path):
+    assert client.get("/api/labeling/batch1/rec1/labels").json() == {"polyps": []}
+    r = client.put("/api/labeling/batch1/rec1/labels", json={"polyps": [{"id": "p1", "status": "fp"}]})
+    assert r.status_code == 200
+    got = client.get("/api/labeling/batch1/rec1/labels").json()
+    assert got["polyps"] == [{"id": "p1", "status": "fp"}] and got["updated_by"] == "fati"
+    assert not (tmp_path / "batch1" / "rec1" / "labels.json.tmp").exists()
+    assert client.put("/api/labeling/batch1/rec1/labels", json={"x": 1}).status_code == 400
+    client.who["u"] = "masoud.clinic"
+    assert client.put("/api/labeling/batch1/rec1/labels", json={"polyps": []}).status_code == 403
+
+
+def test_propagate_follows_a_moving_blob_back(client, tmp_path):
+    """A textured square drifting right 3 px per frame: tracking back from the
+    last frame must walk it left, in cropped full-res coordinates."""
+    import cv2
+    import numpy as np
+    rd = tmp_path / "batch1" / "rec1"
+    (rd / "fov.json").write_text(json.dumps({"rect": {"x": 0, "y": 0, "w": 400, "h": 300},
+                                              "frame_scale": 0.5}))
+    rng = np.random.default_rng(0)
+    patch = (rng.random((40, 40)) * 255).astype(np.uint8)
+    bg = cv2.GaussianBlur((rng.random((150, 200)) * 60).astype(np.uint8), (0, 0), 3)
+    for i in range(10):          # frames are 200x150 = crop (400x300) * scale 0.5
+        img = bg.copy()
+        x = 40 + 3 * i
+        img[50:90, x:x + 40] = patch
+        cv2.imwrite(str(rd / "frames" / f"{i:06d}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    # Seed on frame 9 at full-res coords: (40+27)*2 = 134 .. 214, y 100 .. 180
+    r = client.post("/api/labeling/batch1/rec1/propagate",
+                    json={"frame": 9, "box": [134, 100, 214, 180], "direction": -1})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert [t["i"] for t in out["track"]] == list(range(8, -1, -1))
+    assert out["stopped"] == "video edge"
+    x1 = out["track"][-1]["box"][0]          # frame 0: expected 80
+    assert abs(x1 - 80) < 6, x1
