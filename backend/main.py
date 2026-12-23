@@ -13,7 +13,7 @@ load_dotenv(Path(__file__).parent / ".env")
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from backend import auth, db
-from backend.routes import auth as auth_routes, diagnostics, infer, feedback, recordings, schedule, spectate, status, webrtc_infer
+from backend.routes import auth as auth_routes, diagnostics, infer, feedback, labeling, recordings, schedule, spectate, status, webrtc_infer
 
 # File logger — writes to logs/backend.log, rotates at 5 MB, keeps 3 files
 Path("logs").mkdir(exist_ok=True)
@@ -69,6 +69,7 @@ app.include_router(diagnostics.router, prefix="/api")
 app.include_router(webrtc_infer.router, prefix="/api")
 app.include_router(status.router, prefix="/api")
 app.include_router(schedule.router, prefix="/api")
+app.include_router(labeling.router, prefix="/api")
 
 
 @app.get("/health")

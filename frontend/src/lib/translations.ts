@@ -860,4 +860,28 @@ export const FA: Record<string, string> = {
   "Edit": "ویرایش",
   "This week": "این هفته",
 
+  // --- Labeling page (/labeling) ---
+  "Labeling": "برچسب‌گذاری",
+  "queued": "در صف",
+  "preparing": "در حال آماده‌سازی",
+  "running": "در حال اجرا",
+  "paused": "متوقف موقت",
+  "done": "تمام شد",
+  "case": "پرونده",
+  "Crop": "برش",
+  "Paused: a procedure is being recorded, so the GPU is left to live detection.": "متوقف موقت: یک پروسیجر در حال ضبط است، پردازنده گرافیکی برای تشخیص زنده آزاد گذاشته شده.",
+  "Waiting for the videos before it.": "منتظر ویدیوهای قبلی.",
+  "Finding the picture area…": "در حال پیدا کردن ناحیه تصویر…",
+  "Frame {f} of {n}": "فریم {f} از {n}",
+  "about {m} min left": "حدود {m} دقیقه مانده",
+  "picture area x {x0}–{x1}, y {y0}–{y1} of {w}×{h}; {pct}% border removed.": "ناحیه تصویر x {x0}–{x1}، y {y0}–{y1} از {w}×{h}؛ {pct}٪ حاشیه حذف شد.",
+  "Frames from across the video. The green box is what the model gets; check it holds all of the picture and none of the black.": "فریم‌هایی از سراسر ویدیو. کادر سبز همان چیزی است که مدل می‌بیند؛ بررسی کنید همه تصویر داخلش باشد و هیچ حاشیه سیاهی نه.",
+  "The first frames exactly as fed to the model ({s}×{s}, squeezed to a square like the live app).": "اولین فریم‌ها دقیقاً همان‌طور که به مدل داده شدند ({s}×{s}، مثل برنامه زنده به مربع فشرده شده).",
+  "Top model score per frame ({n} frames). Green = above the live threshold {thr} (shown to the doctor); grey = below it (hidden).": "بالاترین امتیاز مدل در هر فریم ({n} فریم). سبز = بالای آستانه زنده {thr} (به پزشک نشان داده می‌شد)؛ خاکستری = زیر آن (پنهان).",
+  "Play original video": "پخش ویدیوی اصلی",
+  "Hide video": "بستن ویدیو",
+  "No labeling batches yet.": "هنوز دسته‌ای برای برچسب‌گذاری نیست.",
+  "{d} of {n} videos done": "{d} از {n} ویدیو تمام شد",
+  "scores kept down to {f} (live threshold {l})": "امتیازها تا {f} نگه داشته شده (آستانه زنده {l})",
+
 };
