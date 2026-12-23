@@ -58,6 +58,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 from backend.routes.auth import require_user
+from backend.services import record_window
 
 log = logging.getLogger("recordings")
 
@@ -155,7 +156,7 @@ def _decorate(meta: dict) -> dict:
 
 def open_recording(case_id: str, user: str, source: str, mime: str,
                    width: int = 0, height: int = 0, extra: Optional[dict] = None) -> dict:
-    """Validate, check disk, write the metadata sidecar and create the empty
+    """Validate, check clinic hours and disk, write the metadata sidecar and create the empty
     video file. Returns the metadata. Shared by the browser-upload route below
     and the server-side WebRTC recorder (backend/services/webrtc_recorder.py),
     so a recording made either way lands in the same list in the same shape.
@@ -165,6 +166,11 @@ def open_recording(case_id: str, user: str, source: str, mime: str,
         raise HTTPException(status_code=400, detail=f"source must be one of {sorted(SOURCES)}")
     if not mime.startswith(ALLOWED_MIME_PREFIXES):
         raise HTTPException(status_code=400, detail=f"unsupported recording type '{mime}'")
+
+    # Only during clinic hours (backend/services/record_window.py).
+    closed = record_window.refusal()
+    if closed:
+        raise HTTPException(status_code=403, detail=closed)
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     free_mb = shutil.disk_usage(DATA_DIR).free / (1024 * 1024)
