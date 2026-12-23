@@ -1,0 +1,88 @@
+# Plan: label our videos to measure (and fix) late polyp detection
+
+Status: **draft, not started**. Written 2026-12-23. Open questions at the bottom.
+
+## Problem
+
+In clinic use, the model seems to detect a polyp only *after* the doctor has already
+seen it and moved toward it. A detector that fires after the doctor is of little use.
+
+## Goal
+
+Measure the **detection delay** for each polyp:
+
+    delay = (first frame the model fires) − (first frame the polyp is visible)
+
+Then use that number to compare fixes: settings changes, other models, fine-tuning
+(retraining the model a little on our own videos).
+
+## Key decisions (and why)
+
+1. **Find polyps from the doctor's actions, not from the model.**
+   If we only label polyps the model found, we never see the ones it missed completely,
+   and those are the worst cases. Anchors: removal tool (snare/forceps) appears, the scope
+   stops and zooms in. Model output is shown only as a hint.
+   Example: the model fires at 4:10, but the snare appears at 7:30 on a different polyp
+   the model never flagged. Labeling only model hits would miss that polyp.
+
+2. **Check whether today's model already sees the polyp earlier, but stays hidden.**
+   Cheap explanations to rule out before trying new models:
+   - **Confidence threshold:** the model may score the polyp 0.2 early, while the app
+     shows only scores above its threshold.
+   - **Confirmation logic:** `frame_gate` / tracker may need several frames in a row
+     before a box is shown.
+   - **Resolution:** frames are shrunk to 320px, then the model scales them back up to 640
+     (known issue, see the project CLAUDE.md).
+   So the offline run saves **all** detections down to score ~0.05 for every frame.
+   Any threshold can then be tested later without re-running.
+
+3. **Also label stretches with no polyp.** Delay alone is misleading: a model that draws
+   boxes everywhere would look perfect. Report delay together with false alarms (boxes on
+   non-polyps, e.g. per minute).
+
+4. **Labeling tool: a small custom page in our app** (pending confirmation, see Q2).
+   It reuses the app's login and recording access. CVAT (a ready-made open-source
+   labeling tool) is heavy to install on a nearly full server and doesn't support the
+   "jump back to first appearance" workflow well.
+
+## Technical risks
+
+- **Frame numbers must match.** Browser-recorded `.webm` files often have uneven frame
+  timing, and browsers seek in them inaccurately. If the labeling page's "frame 5120" is a
+  different picture than the model's frame 5120, every delay is wrong.
+  → The server decodes each video once into numbered frames. Both the model run and the
+  labeling page use those numbers.
+- **The server GPU (RTX A2000 12 GB) is shared with the live clinic app.** A batch run
+  during clinic hours (~06:45–20:50 Tehran) could slow live detection for the doctor.
+  → Run batches at night or at low priority. Videos are queued, not run in parallel:
+  parallel runs on one GPU barely help. Show one progress bar per video.
+- **Privacy:** videos stay on `noormind-iran`, per `documents/recorded-videos.md`.
+  Nothing is downloaded and nothing goes to outside services (including Modal).
+  The batch run uses the server's own GPU.
+
+## Steps
+
+| # | Step | Output | Rough time |
+|---|---|---|---|
+| 0 | Pick videos: in range, longer than 5 min, newest first, take 5 | A list | ~10 min |
+| 1 | Offline run on the server: decode frames, save all detections down to score ~0.05, progress page | One results file per video | ~½ day to build, ~30 min to run |
+| 2 | Labeling page: score-over-time strip, markers for doctor actions, step frame by frame with arrow keys, draw a box, buttons for "first visible", "removed", "not a polyp" | Labeling tool | ~1 day |
+| 3 | Label the 5 videos (user) | About 10–20 polyps | ~1–2 h |
+| 4 | Report: delay per polyp at the current settings vs. lower thresholds, plus false alarms | First real answer | ~1 h |
+| 5 | Decide: settings fix, then try other models on the same test set (our YOLO11m first, it's free), then fine-tune once ~50+ polyps are labeled | Next plan | — |
+
+### What gets labeled for each polyp
+
+- `first_visible` frame + a box on it (the key label)
+- `removed` frame (proves it is a real polyp), if the doctor removed it
+- Optional: a few boxes after `first_visible`. Cheap to add, useful for fine-tuning later.
+
+Computed from the saved model output, not labeled by hand: the first frame the model
+fires, at each threshold.
+
+## Open questions
+
+1. **What does "in range" mean?** Default: Sunday–Wednesday, starting 13:00–15:59
+   Tehran time, December 2026 onward. That's the same filter as
+   `documents/recordings-report.md`: 57 videos, roughly 20–30 of them longer than 5 min.
+2. **Custom labeling page or CVAT?** Default: custom page.
