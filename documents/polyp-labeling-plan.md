@@ -86,9 +86,13 @@ API in `backend/routes/labeling.py`.
   to its best frame.
 - Play forward, decide by eye: **Valid polyp** or **Not a polyp** (goes to the false-alarm list).
 - For a valid polyp, find where it first appears, two ways that work together:
-  **Track back** (optical flow from `video-label`, copied as `backend/services/propagate.py`,
-  follows the box back until it loses it, up to 900 frames per run, and draws the tracked box on
-  every frame, also while playing), and stepping frame by frame with ←/→.
+  **Track back** (`backend/services/backtrack.py`: optical flow from `video-label`, copied as
+  `propagate.py`, with template matching as fallback for fast scope motion; follows the box back
+  until it loses it, up to 900 frames per run, and draws the tracked box on every frame, also
+  while playing), and stepping frame by frame with ←/→.
+  Measured on 9 real candidates: 6 followed back 28–60 s at 8–17 ms/frame; 3 stopped at once,
+  where the whole picture changed between frames (glare, fast motion). A long run can mean
+  the tracker followed tissue, not the polyp: always check it by eye.
   Then **Set first visible** on the right frame.
 - Every frame shows all model boxes with scores, including the low ones the live app hid
   (dashed). The zoom strip shows ±10 s of per-frame scores around the playhead.

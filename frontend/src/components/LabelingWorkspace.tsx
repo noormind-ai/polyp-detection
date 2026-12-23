@@ -22,7 +22,7 @@ import { useLanguage } from "@/lib/i18n";
 import {
   coveringPolyp, fmtTime, frameAt, groupCandidates, mergeTrack, modelFirstFire,
   polypBoxAt, polypSpan, seekTime,
-  type Candidate, type Labels, type ModelBox, type Polyp, type XYXY,
+  type Candidate, type Labels, type ModelBox, type Polyp, type TrackPoint, type XYXY,
 } from "@/lib/labeling";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "";
@@ -231,11 +231,11 @@ export default function LabelingWorkspace({ batch, rec, caseId }: { batch: strin
     setMsg(t("Tracking back…"));
     try {
       const from = frame;
-      const r = await api<{ track: { i: number; box: XYXY; drift: number }[]; stopped: string }>(
+      const r = await api<{ track: TrackPoint[]; stopped: string }>(
         `${base}/propagate`,
         { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ frame: from, box, direction: -1 }) });
-      const seed = { i: from, box, drift: 0 };
+      const seed: TrackPoint = { i: from, box, how: "seed" };
       const points = mergeTrack(selPolyp.track?.points, from, [seed, ...r.track]);
       updatePolyp(selPolyp.id, { track: { from, stopped: r.stopped, points } });
       setDrawn(null);
@@ -346,7 +346,8 @@ export default function LabelingWorkspace({ batch, rec, caseId }: { batch: strin
       if (p.status !== "valid") continue;
       const isSel = selPolyp?.id === p.id;
       const tp = p.track?.points.find(q => q.i === frame);
-      if (tp) box(tp.box, COLORS.track, isSel ? 3 : 1.5, [], isSel ? t("tracked") : undefined);
+      if (tp) box(tp.box, COLORS.track, isSel ? 3 : 1.5, tp.how === "hold" ? [6, 4] : [],
+                  isSel ? (tp.how === "hold" ? t("tracked (guess)") : t("tracked")) : undefined);
       if (p.first_visible?.frame === frame && p.first_visible.box)
         box(p.first_visible.box, COLORS.first, 3, [], t("first visible"));
     }

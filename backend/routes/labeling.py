@@ -11,7 +11,7 @@ GET /api/labeling/{batch}/{recording_id}/frame/{i}       cropped frame i, as the
 GET /api/labeling/{batch}/{recording_id}/scores          top model score per frame (for a timeline)
 GET /api/labeling/{batch}/{recording_id}/detections      every frame's timestamp and boxes (for the overlay)
 GET/PUT /api/labeling/{batch}/{recording_id}/labels      the labeler's decisions (labels.json, the only file written)
-POST /api/labeling/{batch}/{recording_id}/propagate      follow a box back (or forward) by optical flow
+POST /api/labeling/{batch}/{recording_id}/propagate      follow a box back (or forward): optical flow, then template matching
 
 Coordinates: every box here is [x1, y1, x2, y2] in CROPPED full-resolution
 pixels (the picture area fov.json "rect" cut out of the original frame), the
@@ -33,7 +33,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
-from backend.services import propagate as flow
+from backend.services import backtrack
 
 from backend.routes.auth import require_user
 
@@ -210,7 +210,8 @@ class PropagateIn(BaseModel):
 @router.post("/{batch}/{recording_id}/propagate")
 def propagate_box(batch: str, recording_id: str, body: PropagateIn,
                   user: str = Depends(require_labeler)):
-    """Follow a box frame by frame from `frame` until optical flow loses it.
+    """Follow a box frame by frame from `frame` until the tracker loses it
+    (backend/services/backtrack.py: optical flow, then template matching).
 
     Runs on the saved frames/ JPEGs, so frame numbers are exactly the model's.
     Going back, the last frame returned is the tracker's guess for where the
@@ -219,10 +220,8 @@ def propagate_box(batch: str, recording_id: str, body: PropagateIn,
     blocks live traffic."""
     d = _rec_dir(batch, recording_id)
     fov = _read_json(d / "fov.json") or {}
-    rect = fov.get("rect") or {}
     scale = float(fov.get("frame_scale") or 1.0)
-    W, H = round(rect.get("w", 0) * scale), round(rect.get("h", 0) * scale)
-    if W <= 0 or H <= 0:
+    if not fov.get("rect"):
         raise HTTPException(status_code=409, detail="no crop for this recording yet")
     step = -1 if body.direction < 0 else 1
     paths: list[str] = []
@@ -235,17 +234,9 @@ def propagate_box(batch: str, recording_id: str, body: PropagateIn,
         i += step
     if not paths:
         raise HTTPException(status_code=404, detail="no such frame")
-    x1, y1, x2, y2 = body.box
-    seed = [x1 * scale / W, y1 * scale / H, x2 * scale / W, y2 * scale / H]
-    out = flow.propagate(paths, seed, body.max_frames, W, H)
-    k = lambda v, side: round(v * side / scale, 1)  # noqa: E731  normalised -> cropped full-res px
+    seed = [v * scale for v in body.box]          # cropped full-res px -> frames/ px
+    out, stopped = backtrack.track(paths, seed, body.max_frames)
     track = [{"i": body.frame + step * o["offset"],
-              "box": [k(o["bbox"][0], W), k(o["bbox"][1], H), k(o["bbox"][2], W), k(o["bbox"][3], H)],
-              "drift": o["drift"]} for o in out]
-    if len(track) >= body.max_frames:
-        stopped = "limit"
-    elif len(track) >= len(paths) - 1:
-        stopped = "video edge"
-    else:
-        stopped = "lost"
+              "box": [round(v / scale, 1) for v in o["box"]],
+              "how": o["how"], "score": o["score"]} for o in out]
     return {"from": body.frame, "direction": step, "track": track, "stopped": stopped}

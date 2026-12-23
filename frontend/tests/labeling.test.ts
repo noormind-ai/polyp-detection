@@ -50,8 +50,8 @@ test("a decided polyp hides its candidate, not others", () => {
 });
 
 test("a new tracker run replaces older points before its start", () => {
-  const old = [5, 6, 7, 8].map(i => ({ i, box: [0, 0, 1, 1] as [number, number, number, number], drift: 0 }));
-  const fresh = [5, 4, 3].map(i => ({ i, box: [9, 9, 9, 9] as [number, number, number, number], drift: 0 }));
+  const old = [5, 6, 7, 8].map(i => ({ i, box: [0, 0, 1, 1] as [number, number, number, number], how: "flow" as const }));
+  const fresh = [5, 4, 3].map(i => ({ i, box: [9, 9, 9, 9] as [number, number, number, number], how: "flow" as const }));
   const m = mergeTrack(old, 6, fresh);
   assert.deepEqual(m.map(t => t.i), [3, 4, 5, 7, 8]);
   assert.equal(m[2].box[0], 9);

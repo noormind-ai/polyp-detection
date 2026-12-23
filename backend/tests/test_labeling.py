@@ -111,3 +111,30 @@ def test_propagate_follows_a_moving_blob_back(client, tmp_path):
     assert out["stopped"] == "video edge"
     x1 = out["track"][-1]["box"][0]          # frame 0: expected 80
     assert abs(x1 - 80) < 6, x1
+
+
+def test_tracker_survives_fast_jumps_and_stops_when_gone(tmp_path):
+    """The scope can move tens of px per frame; optical flow alone lost the
+    box after one frame on real footage. A blob jumping 30 px per frame must
+    still be followed, and the run must end where the blob disappears."""
+    import cv2
+    import numpy as np
+    from backend.services import backtrack
+    rng = np.random.default_rng(1)
+    patch = (rng.random((40, 40)) * 255).astype(np.uint8)
+    patch = cv2.GaussianBlur(patch, (0, 0), 1.2)
+    paths = []
+    for k in range(8):            # walk order: blob at x = 250 - 30k; gone from k = 6
+        img = np.full((200, 400), 90, np.uint8)
+        img += (rng.random((200, 400)) * 8).astype(np.uint8)
+        if k < 6:
+            x = 250 - 30 * k
+            img[80:120, x:x + 40] = patch
+        p = tmp_path / f"{k}.jpg"
+        cv2.imwrite(str(p), img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        paths.append(str(p))
+    out, stopped = backtrack.track(paths, [250, 80, 290, 120], 50)
+    assert [o["offset"] for o in out] == [1, 2, 3, 4, 5], out
+    assert stopped in ("lost", "video edge")
+    assert abs(out[-1]["box"][0] - 100) < 5
+    assert all(o["how"] != "hold" for o in out)

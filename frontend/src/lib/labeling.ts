@@ -24,7 +24,9 @@ export interface Candidate {
   frames: number;       // frames in the run that had a box above threshold
 }
 
-export interface TrackPoint { i: number; box: XYXY; drift: number }
+/** One tracker box. how: "flow" / "template" = found on that frame;
+ *  "hold" = not found, last box carried over a blurry frame; "seed" = where you started it. */
+export interface TrackPoint { i: number; box: XYXY; how?: "flow" | "template" | "hold" | "seed" }
 
 /** One labeled object: owned by the labels file of ONE recording. */
 export interface Polyp {
