@@ -80,9 +80,30 @@ Then use that number to compare fixes: settings changes, other models, fine-tuni
 Computed from the saved model output, not labeled by hand: the first frame the model
 fires, at each threshold.
 
+## Video selection (step 0, done 2026-12-23)
+
+"In range" (confirmed by the user) = account `masoud.clinic`, Sunday–Wednesday,
+recording **starts** 13:00–15:59 Tehran time, from 2026-12-02. Accessed with the filter
+script in `documents/recorded-videos.md`, plus a minimum length of 5 min.
+
+Result: **29 of 57** in-range videos are ≥ 5 min. The first batch is the 5 newest:
+
+| Tehran start | Length | Size | Path (under `backend/data/`) |
+|---|---|---|---|
+| 2026-12-22 Tue 14:23 | 15.1 min | 435 MB | `recordings/f1b4c6d4/09eb78443894.mp4` |
+| 2026-12-22 Tue 14:13 | 5.1 min | 152 MB | `recordings/30b05d31/5952b9c7db97.mp4` |
+| 2026-12-22 Tue 13:03 | 9.7 min | 266 MB | `recordings/be836830/181d2ce856d4.mp4` |
+| 2026-12-21 Mon 15:38 | 12.7 min | 412 MB | `recordings/e65ca668/c9443b944707.mp4` |
+| 2026-12-21 Mon 15:03 | 10.8 min | 300 MB | `recordings/d39b415b/82a26a4dee61.mp4` |
+
+Notes for step 1:
+- These are `.mp4` (newer recorder); videos from 2026-12-07 are `.webm` with no stored
+  frame count.
+- Frame rate is about **14–15 fps** (e.g. 13,176 frames in 15.1 min), not 25–30. One frame
+  ≈ 70 ms, so "delay" can be measured fairly finely.
+- Total ≈ 53 min of video, ≈ 47k frames.
+
 ## Open questions
 
-1. **What does "in range" mean?** Default: Sunday–Wednesday, starting 13:00–15:59
-   Tehran time, December 2026 onward. That's the same filter as
-   `documents/recordings-report.md`: 57 videos, roughly 20–30 of them longer than 5 min.
+1. ~~What does "in range" mean?~~ Resolved, see "Video selection".
 2. **Custom labeling page or CVAT?** Default: custom page.
