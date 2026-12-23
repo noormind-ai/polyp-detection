@@ -109,8 +109,75 @@ ssh noormind-iran 'cd /home/fati/noormind/polyp-detection/backend/data/recording
 ```
 
 Join sizes to metadata by `<recording_id>`. Everything is read-only; nothing needs sudo.
-The 2026-12-17 report (`documents/recordings-report.md` / `.pdf`, if present) was made
-exactly this way; its generator script was a throwaway and is not in the repo.
+The report (`documents/recordings-report.md`, if present; last regenerated 2026-12-23,
+covering 2026-12-02 → 2026-12-22) was made exactly this way; its generator script was a
+throwaway and is not in the repo. Any `recordings-report.pdf` next to it is an older
+2026-12-17 version and is not kept up to date.
+
+## Finding the videos in a date / weekday / time range
+
+To list the videos recorded in a range (e.g. "Sun–Wed, 13:00–16:00, this month"),
+filter on the **metadata**, not on file dates: a file's modification time is when it was
+last written or moved to the archive, not when the procedure happened.
+
+Rules for the filter:
+
+- Use `started_at` (Unix seconds, UTC) converted to **Tehran time** (UTC+3:30, no DST).
+  Filter on the Tehran date, weekday and hour, never on the UTC ones.
+- Iranian week: Shanbe = Sat … Jomee = Fri. In Python `weekday()` Mon=0 … Sun=6,
+  so Sun–Wed is `{6, 0, 1, 2}`.
+- "Inside 13:00–16:00" here means the recording **starts** at 13:00–15:59. On the
+  2026-12 data, "still running at some point in the window" gave the same result;
+  re-check if you need the other definition.
+- Cap the duration (trap 1 above), and use a size that follows the symlink (`os.stat`,
+  `stat -L`), or archived videos count as ~0 bytes.
+- The video path is the json path with `ext` from the json (stored with or without a
+  leading dot: strip it).
+
+Ready-to-run, read-only, runs **on the server** (nothing is downloaded). Save it locally
+(outside the repo), edit the four settings at the top, then
+`ssh noormind-iran python3 - < filter.py`:
+
+```python
+# Filter recordings by date / weekday / hour. Runs ON the server, reads metadata only.
+import json, glob, os, datetime as dt
+TZ = dt.timezone(dt.timedelta(hours=3, minutes=30))        # Tehran, no DST
+FROM, TO = dt.date(2026, 12, 2), dt.date(2026, 12, 31)      # inclusive, Tehran dates
+DAYS = {6, 0, 1, 2}             # Python weekday: Mon=0 … Sun=6  -> here Sun–Wed
+HOURS = (13, 16)                # start hour >= 13 and < 16; None = any time
+USERS = {"masoud.clinic"}       # None = every account
+os.chdir("/home/fati/noormind/polyp-detection/backend/data")
+n = secs = size = 0
+rows = []
+for f in glob.glob("recordings/*/*.json"):
+    m = json.load(open(f))
+    if not m.get("started_at") or (USERS and m.get("user") not in USERS):
+        continue
+    st = dt.datetime.fromtimestamp(m["started_at"], TZ)
+    if not (FROM <= st.date() <= TO and st.weekday() in DAYS):
+        continue
+    if HOURS and not HOURS[0] <= st.hour < HOURS[1]:
+        continue
+    d = (m.get("duration_ms") or 0) / 1000                  # cap the known-bad durations
+    end = m.get("ended_at") or m.get("updated_at")
+    if end:
+        d = min(d, max(0, end - m["started_at"]))
+    v = f[:-5] + "." + m.get("ext", "webm").lstrip(".")
+    b = os.stat(v).st_size if os.path.exists(v) else 0       # os.stat follows the symlink
+    n, secs, size = n + 1, secs + d, size + b
+    rows.append(f"{st:%Y-%m-%d %a %H:%M}  {d/60:6.1f} min  {b/1e6:8.1f} MB  {v}")
+print(*sorted(rows), sep="\n")
+print(f"{n} videos, {secs/3600:.2f} h, {size/1e9:.2f} GB")
+```
+
+It prints one line per video (Tehran start time, length, size, path) and a total.
+Checked 2026-12-23 with the settings shown: 57 videos, 5.98 h, 10.42 GB, which matches
+the report's "Sunday–Wednesday, 13:00–16:00 window" section. Add `recordings_archive/*/*.json`
+to the glob if you also want the old test sessions.
+
+To then *use* the selected videos, keep them on the server: read them through the paths
+printed (they work through the symlink), or copy them to a folder on the NFS
+(`cp -L`, so you copy the video and not the link). Don't download them (see "Rules").
 
 ## Rules
 
